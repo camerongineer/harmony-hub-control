@@ -61,6 +61,24 @@ of them.
 | InputNext | The input menu key |
 | Number0 to Number9, Red, Green, Yellow, Blue, Captions | Those keys |
 
+## App launches
+
+A network TV can also open apps. Each app launch is a device command whose
+value is `launch:<package>`; codex_androidtv starts the app over ADB, so the
+hub opens it without the TV's own remote.
+
+These commands are not in the fixed set the writer gives a new TV. They live
+on the device as ordinary commands — a friendly name such as `SmartTube` and a
+value of `launch:<package>` such as `launch:org.smarttube.stable`. A later
+input or name edit keeps them.
+
+The first launch asks the TV to trust the hub once: it shows **Allow USB
+debugging?**. Tap **Allow** (and "always allow from this computer" if offered)
+and the TV remembers the hub's key, so every launch after that opens the app
+at once with no prompt. If a launch ever stops answering — the TV was reset,
+or it turned debugging off — the hub's log records it; turning debugging back
+on on the TV fixes it.
+
 ## Inputs
 
 TVs switch inputs in different ways, so each network TV says how in its

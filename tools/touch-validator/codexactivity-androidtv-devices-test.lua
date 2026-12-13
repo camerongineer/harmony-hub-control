@@ -485,5 +485,32 @@ local renamedInput = refused({ { name = "Shield", command = "InputHdmi2" }, { na
 check("but it may move to another slot", renamedInput.ok and hasCommand(tvEntry(), "Input7") ~= nil and
   hasCommand(tvEntry(), "Input6") == nil, renamedInput.error)
 
+-- App-launch commands (codex_androidtv "launch:<package>") are not part of the
+-- fixed set: a hand-edit put them on the TV. A later inputs/name edit must keep
+-- them, their {c} token and their id, and must not duplicate them.
+resetHub(seedState())
+androidtv({ devices = { TV } })
+local launchList = stored("DeviceList")
+local launchTv
+for _, entry in ipairs(launchList.DevicesWithFeatures) do
+  local auto = entry.Device.AutoDetectedDevice
+  if type(auto) == "table" and type(auto.Id) == "string" and
+      string.sub(auto.Id, 1, 20) == "melodious-androidtv-" then
+    launchTv = entry
+  end
+end
+launchTv.Commands[#launchTv.Commands + 1] = { ["Id-"] = 39000230, Name = "SmartTube",
+  Parameters = { { Key = "{c}", Value = "launch:org.smarttube.stable" } } }
+hub.files.DeviceList.text = encodeJson(launchList)
+local launchKept = androidtv({ devices = { { entity = TV.entity, name = "Den TV",
+  manufacturer = TV.manufacturer, model = TV.model } } })
+local smart = hasCommand(tvEntry(), "SmartTube")
+check("a hand-added launch command survives a later rename", launchKept.ok and smart ~= nil and
+  smart.Parameters[1].Value == "launch:org.smarttube.stable", smart and encodeJson(smart))
+check("the launch command keeps its id", smart ~= nil and smart["Id-"] == 39000230,
+  smart and tostring(smart["Id-"]))
+check("the launch command is not duplicated by the fixed set", #tvEntry().Commands == 52,
+  #tvEntry().Commands)
+
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

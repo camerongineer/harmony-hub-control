@@ -4760,6 +4760,28 @@ local function androidTvResolveInputs(spec, family, old)
       have[string.lower(input.command)] = true
     end
   end
+  -- App-launch commands (codex_androidtv "launch:<package>") are not part of the
+  -- fixed set above: they were put on the device outside a commit. Keep the ones
+  -- still on the device so an inputs or name edit never drops a button's target.
+  -- haDeviceEntry matches commands by name, so each keeps its id.
+  if old then
+    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+      if type(command) == "table" and type(command.Name) == "string" then
+        local launch
+        for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if type(param) == "table" and param.Key == "{c}" and type(param.Value) == "string" and
+              string.sub(param.Value, 1, 7) == "launch:" then
+            launch = param.Value
+            break
+          end
+        end
+        if launch and not have[string.lower(command.Name)] and #spec.commands < HA_MAX_COMMANDS then
+          spec.commands[#spec.commands + 1] = {name = command.Name, value = launch}
+          have[string.lower(command.Name)] = true
+        end
+      end
+    end
+  end
 end
 
 -- Resolve a webOS TV's inputs and apps once the old device is known: keep

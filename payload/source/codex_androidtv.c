@@ -18,6 +18,7 @@
  *
  * Files in --dir (default /data/codex/androidtv):
  *   client.key.der  client.crt.der   the hub's own identity (RSA-2048, made on first use)
+ *   adb_key.der     adb_key.blob     the ADB key for launch:<package> (made on first use)
  *   tvs.tsv                          one paired TV per line: id host mac btaddr name
  *   tv-<id>.crt.der                  each TV's certificate; its public key is pinned
  *   inputs-<id>.tsv                  how the TV switches inputs, set from the web app (see INPUT PROFILES)
@@ -51,7 +52,7 @@
 
 #include "bearssl.h"
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 #define MAX_TVS 8
 /* A TV id is TV_ID_PREFIX plus 8 hex digits of SHA-256 over its certificate. */
 #define TV_ID_PREFIX "androidtv"
@@ -923,6 +924,514 @@ static void tvs_load(void) {
 		inputs_load(t);
 	}
 	free(text);
+}
+
+/* ================================================================== adb app launch
+ *
+ * The remote protocol opens apps by link, but not every app has a deep link
+ * (Jellyfin has none) and Google removed the Play Store's instant-launch
+ * links. For those, this speaks the ADB wire protocol directly: connect to
+ * the TV's adb port, authenticate with a dedicated RSA key (made on first
+ * use, like the hub identity), and run "monkey -p <pkg> 1" over the shell
+ * service, which starts the app. The first use raises "Allow USB debugging?"
+ * on the TV; tapping Allow once (with "always allow") makes later launches
+ * instant.
+ *
+ * The job runs in a forked child (like the identity keygen): it can block for
+ * minutes while the user walks to the TV and taps Allow, and the poll loop
+ * must keep serving the TVs. adbjob_poll reaps it.
+ *
+ * Files in --dir (besides the identity):
+ *   adb_key.der    the ADB private key (PKCS#1 DER, RSA-2048)
+ *   adb_key.blob   its public key as the 524-byte mincrypt struct adbd wants
+ */
+
+#define ADB_PORT 5555
+#define ADB_CONNECT_MS 5000      /* TCP connect */
+#define ADB_HANDSHAKE_MS 5000    /* per message of the CNXN/AUTH handshake */
+#define ADB_APPROVE_MS 120000    /* first use: wait for the Allow tap */
+#define ADB_STREAM_MS 6000       /* pump the shell output after the command */
+
+/* Message command constants (docs/dev/protocol.md in the adb sources). */
+#define A_CNXN 0x4e584e43u
+#define A_AUTH 0x48545541u
+#define A_OPEN 0x4e45504fu
+#define A_OKAY 0x59414b4fu
+#define A_CLSE 0x45534c43u
+#define A_WRTE 0x45545257u
+#define A_STLS 0x534c5453u
+#define ADB_AUTH_TOKEN 1
+#define ADB_AUTH_SIGNATURE 2
+#define ADB_AUTH_RSAPUBLICKEY 3
+
+static pid_t adbjob_pid;
+static char adbjob_tv[TV_ID_MAX], adbjob_host[16], adbjob_pkg[128];
+
+/* Android package names are letters, digits, dots and underscores. Checking
+ * that keeps the shell command string free of anything the TV's shell could
+ * interpret. */
+static int pkg_ok(const char *s) {
+	size_t n = strlen(s);
+	if (n < 3 || n > 120) return 0;
+	for (const char *p = s; *p; p++)
+		if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '_')) return 0;
+	return 1;
+}
+
+/* ADB header words are little-endian on the wire (the hub is big-endian). */
+static void adb_put32(unsigned char *p, uint32_t v) {
+	p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+	p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static uint32_t adb_get32(const unsigned char *p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void adb_b64(char *out, const unsigned char *in, size_t len) {
+	static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	size_t o = 0;
+	for (size_t i = 0; i < len; i += 3) {
+		uint32_t v = (uint32_t)in[i] << 16;
+		if (i + 1 < len) v |= (uint32_t)in[i + 1] << 8;
+		if (i + 2 < len) v |= in[i + 2];
+		out[o++] = T[(v >> 18) & 63];
+		out[o++] = T[(v >> 12) & 63];
+		out[o++] = i + 1 < len ? T[(v >> 6) & 63] : '=';
+		out[o++] = i + 2 < len ? T[v & 63] : '=';
+	}
+	out[o] = 0;
+}
+
+/* The 524-byte mincrypt struct adbd expects in A_AUTH(RSAPUBLICKEY): len,
+ * n0inv, n[64] little-endian, rr[64] little-endian, exponent — exactly what
+ * libmincrypt/tools/DumpPublicKey.java computes. nbe is the modulus in
+ * big-endian bytes (256 for RSA-2048); e is the public exponent. */
+static void adb_mincrypt_blob(const unsigned char *nbe, size_t nlen, uint32_t e, unsigned char *blob) {
+	uint32_t nw[64], r1[64], prod[130];
+	/* the modulus as little-endian 32-bit words */
+	for (size_t i = 0; i < 64; i++)
+		nw[i] = ((uint32_t)nbe[nlen - 1 - 4 * i]) | ((uint32_t)nbe[nlen - 2 - 4 * i] << 8) |
+		        ((uint32_t)nbe[nlen - 3 - 4 * i] << 16) | ((uint32_t)nbe[nlen - 4 - 4 * i] << 24);
+	/* n0inv = -n0^-1 mod 2^32; Newton's method doubles the correct bits a step */
+	uint32_t x = 1;
+	for (int i = 0; i < 5; i++) x *= 2u - nw[0] * x;
+	uint32_t n0inv = 0u - x;
+	/* r1 = 2^2048 - n: n is 2048 bits, so this is already 2^2048 mod n */
+	uint32_t carry = 1;
+	for (int i = 0; i < 64; i++) {
+		uint64_t v = (uint64_t)(~nw[i]) + carry;
+		r1[i] = (uint32_t)v;
+		carry = (uint32_t)(v >> 32);
+	}
+	/* prod = r1 * r1 (a 2048-bit square fits in 128 words) */
+	memset(prod, 0, sizeof prod);
+	for (int i = 0; i < 64; i++) {
+		uint64_t acc = 0;
+		for (int j = 0; j < 64; j++) {
+			uint64_t cur = (uint64_t)r1[i] * r1[j] + prod[i + j] + acc;
+			prod[i + j] = (uint32_t)cur;
+			acc = cur >> 32;
+		}
+		int k = i + 64;
+		while (acc) {
+			uint64_t cur = (uint64_t)prod[k] + acc;
+			prod[k] = (uint32_t)cur;
+			acc = cur >> 32;
+			k++;
+		}
+	}
+	/* binary long division of prod by n, from the top bit: rem stays < n */
+	uint32_t rem[65];
+	memset(rem, 0, sizeof rem);
+	for (int wi = 127; wi >= 0; wi--) {
+		for (int bit = 31; bit >= 0; bit--) {
+			uint64_t c2 = (prod[wi] >> bit) & 1;
+			for (int i = 0; i < 65; i++) {
+				uint64_t cur = ((uint64_t)rem[i] << 1) | c2;
+				rem[i] = (uint32_t)cur;
+				c2 = cur >> 32;
+			}
+			int ge = rem[64] != 0;
+			if (!ge) {
+				ge = 1;   /* all words equal: rem == n still counts as >= */
+				for (int i = 63; i >= 0; i--) {
+					if (rem[i] != nw[i]) { ge = rem[i] > nw[i]; break; }
+				}
+			}
+			if (ge) {
+				uint64_t borrow = 0;
+				for (int i = 0; i < 64; i++) {
+					uint64_t cur = (uint64_t)rem[i] - nw[i] - borrow;
+					rem[i] = (uint32_t)cur;
+					borrow = (cur >> 63) & 1;
+				}
+				rem[64] -= (uint32_t)borrow;
+			}
+		}
+	}
+	adb_put32(blob, 64);
+	adb_put32(blob + 4, n0inv);
+	for (int i = 0; i < 64; i++) adb_put32(blob + 8 + 4 * i, nw[i]);
+	for (int i = 0; i < 64; i++) adb_put32(blob + 264 + 4 * i, rem[i]);
+	adb_put32(blob + 520, e);
+}
+
+static br_skey_decoder_context adb_skey_ctx;
+static const br_rsa_private_key *adb_sk;
+static unsigned char adb_blob[524];
+
+static int adb_key_load(void) {
+	char kpath[256], bpath[256];
+	path_in_dir(kpath, sizeof kpath, "adb_key.der");
+	path_in_dir(bpath, sizeof bpath, "adb_key.blob");
+	size_t klen, blen;
+	unsigned char *k = read_file(kpath, &klen);
+	unsigned char *b = read_file(bpath, &blen);
+	if (!k || !b || blen != sizeof adb_blob) { free(k); free(b); return -1; }
+	br_skey_decoder_init(&adb_skey_ctx);
+	br_skey_decoder_push(&adb_skey_ctx, k, klen);
+	if (br_skey_decoder_last_error(&adb_skey_ctx) || br_skey_decoder_key_type(&adb_skey_ctx) != BR_KEYTYPE_RSA) {
+		free(k); free(b);
+		return -1;
+	}
+	adb_sk = br_skey_decoder_get_rsa(&adb_skey_ctx);
+	memcpy(adb_blob, b, sizeof adb_blob);
+	free(k); free(b);
+	return 0;
+}
+
+/* Child only: make the ADB key the same way the hub identity is made (the
+ * keygen takes about half a minute on the hub), write both files, keep the
+ * key loaded for this job. */
+static int adb_key_make(void) {
+	br_hmac_drbg_context rng;
+	br_hmac_drbg_init(&rng, &br_sha256_vtable, NULL, 0);
+	br_prng_seeder seeder = br_prng_seeder_system(NULL);
+	if (!seeder || !seeder(&rng.vtable)) { logmsg("adb: no system entropy source"); return -1; }
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	br_hmac_drbg_update(&rng, &tv, sizeof tv);
+
+	static unsigned char kpriv[BR_RSA_KBUF_PRIV_SIZE(2048)], kpub[BR_RSA_KBUF_PUB_SIZE(2048)];
+	static br_rsa_private_key adb_sk_store;   /* points into kpriv, which is static */
+	br_rsa_private_key sk;
+	br_rsa_public_key pk;
+	long long t0 = now_ms();
+	if (!br_rsa_keygen_get_default()(&rng.vtable, &sk, kpriv, &pk, kpub, 2048, 65537)) {
+		logmsg("adb: RSA key generation failed");
+		return -1;
+	}
+	static unsigned char dbuf[256];
+	size_t dlen = br_rsa_compute_privexp_get_default()(dbuf, &sk, 65537);
+	if (!dlen) { logmsg("adb: could not compute the private exponent"); return -1; }
+	logmsg("adb: made the ADB key in %lld ms", now_ms() - t0);
+
+	/* PKCS#1 RSAPrivateKey DER, the shape client.key.der already has */
+	struct der in = {0}, key = {0};
+	der_small(&in, 0);
+	der_uint(&in, pk.n, pk.nlen);
+	der_uint(&in, pk.e, pk.elen);
+	der_uint(&in, dbuf, dlen);
+	der_uint(&in, sk.p, sk.plen);
+	der_uint(&in, sk.q, sk.qlen);
+	der_uint(&in, sk.dp, sk.dplen);
+	der_uint(&in, sk.dq, sk.dqlen);
+	der_uint(&in, sk.iq, sk.iqlen);
+	der_wrap(&key, 0x30, &in);
+
+	adb_mincrypt_blob(pk.n, pk.nlen, 65537, adb_blob);
+
+	char kpath[256], bpath[256];
+	path_in_dir(kpath, sizeof kpath, "adb_key.der");
+	path_in_dir(bpath, sizeof bpath, "adb_key.blob");
+	if (write_file_atomic(kpath, key.b, key.n, 0600) < 0 || write_file_atomic(bpath, adb_blob, sizeof adb_blob, 0600) < 0) {
+		logmsg("adb: could not write the ADB key to %s: %s", opt_dir, strerror(errno));
+		return -1;
+	}
+	adb_sk_store = sk;
+	adb_sk = &adb_sk_store;
+	return 0;
+}
+
+static int adb_connect_timeout(const char *host, int port, int timeout_ms) {
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return -1;
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int one = 1;
+	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0 && errno != EINPROGRESS) { close(fd); return -1; }
+	struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+	if (poll(&pfd, 1, timeout_ms) <= 0) { close(fd); return -1; }
+	int err = 0;
+	socklen_t elen = sizeof err;
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+	if (err) { close(fd); return -1; }
+	return fd;
+}
+
+/* One message out: 24-byte header (little-endian words, checksum = the sum of
+ * the payload bytes, magic = command ^ 0xffffffff — what the TV's adbd
+ * accepts) then the payload. Messages before the TV's own CNXN stay under
+ * 4096 bytes, the old hard limit. */
+static int adb_send(int fd, uint32_t cmd, uint32_t arg0, uint32_t arg1, const void *payload, size_t len) {
+	if (len > 4096) return -1;
+	unsigned char buf[24 + 4096];
+	const unsigned char *pl = (const unsigned char *)payload;
+	uint32_t csum = 0;
+	for (size_t i = 0; i < len; i++) csum += pl[i];
+	unsigned char *p = buf;
+	adb_put32(p, cmd); p += 4;
+	adb_put32(p, arg0); p += 4;
+	adb_put32(p, arg1); p += 4;
+	adb_put32(p, (uint32_t)len); p += 4;
+	adb_put32(p, csum); p += 4;
+	adb_put32(p, cmd ^ 0xffffffffu); p += 4;
+	memcpy(p, pl, len);
+	size_t total = 24 + len, off = 0;
+	while (off < total) {
+		ssize_t w = send(fd, buf + off, total - off, 0);
+		if (w > 0) { off += (size_t)w; continue; }
+		if (w < 0 && errno == EINTR) continue;
+		if (w < 0 && errno == EAGAIN) {
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+			if (poll(&pfd, 1, ADB_CONNECT_MS) <= 0) return -1;
+			continue;
+		}
+		return -1;
+	}
+	return 0;
+}
+
+/* 1 = the whole thing arrived, 0 = nothing before the timeout, -1 = error,
+ * EOF, or a partial message (framing lost). */
+static int adb_read_exact(int fd, unsigned char *buf, size_t len, int timeout_ms) {
+	size_t off = 0;
+	long long deadline = now_ms() + timeout_ms;
+	while (off < len) {
+		int left = (int)(deadline - now_ms());
+		if (left <= 0) return off ? -1 : 0;
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		int r = poll(&pfd, 1, left);
+		if (r < 0) { if (errno == EINTR) continue; return -1; }
+		ssize_t k = recv(fd, buf + off, len - off, 0);
+		if (k == 0) return -1;
+		if (k < 0) { if (errno == EINTR || errno == EAGAIN) continue; return -1; }
+		off += (size_t)k;
+	}
+	return 1;
+}
+
+static int adb_recv(int fd, int timeout_ms, uint32_t *cmd, uint32_t *arg0, uint32_t *arg1,
+                    unsigned char *pl, size_t cap, size_t *plen) {
+	unsigned char head[24];
+	int r = adb_read_exact(fd, head, sizeof head, timeout_ms);
+	if (r != 1) return r;
+	uint32_t c = adb_get32(head), a0 = adb_get32(head + 4), a1 = adb_get32(head + 8);
+	uint32_t len = adb_get32(head + 12), magic = adb_get32(head + 20);
+	if (magic != (c ^ 0xffffffffu) || len > cap) return -1;
+	size_t n = 0;
+	if (len) {
+		if (adb_read_exact(fd, pl, len, timeout_ms) != 1) return -1;
+		n = len;
+	}
+	*cmd = c; *arg0 = a0; *arg1 = a1; *plen = n;
+	return 1;
+}
+
+/* Child process: the whole job, at low priority; the parent keeps serving
+ * the TVs meanwhile. */
+static int adb_launch_child(void) {
+	setpriority(PRIO_PROCESS, 0, 10);
+	logmsg("TV %s: adb launch: %s at %s:%d", adbjob_tv, adbjob_pkg, adbjob_host, ADB_PORT);
+
+	if (adb_key_load() < 0) {
+		logmsg("TV %s: adb: no ADB key yet, making one (first launch only)", adbjob_tv);
+		if (adb_key_make() < 0) return 1;
+	}
+
+	int fd = adb_connect_timeout(adbjob_host, ADB_PORT, ADB_CONNECT_MS);
+	if (fd < 0) {
+		logmsg("TV %s: adb: cannot reach %s:%d - is the Streamer on and adb enabled?",
+		       adbjob_tv, adbjob_host, ADB_PORT);
+		return 1;
+	}
+
+	int rc = 1;
+	unsigned char pl[8192];
+	uint32_t cmd, arg0, arg1;
+	size_t plen;
+	int signed_once = 0, offered = 0;
+	long long approve_until = 0;
+
+	if (adb_send(fd, A_CNXN, 0x01000000, 65536, "host::", 7) < 0) {
+		logmsg("TV %s: adb: could not send the connect message", adbjob_tv);
+		goto done;
+	}
+
+	for (;;) {
+		int tmo = ADB_HANDSHAKE_MS;
+		if (offered) {
+			tmo = (int)(approve_until - now_ms());
+			if (tmo <= 0) {
+				logmsg("TV %s: adb: no approval after %d s; the app was not launched",
+				       adbjob_tv, ADB_APPROVE_MS / 1000);
+				goto done;
+			}
+		}
+		int r = adb_recv(fd, tmo, &cmd, &arg0, &arg1, pl, sizeof pl, &plen);
+		if (r < 0) {
+			logmsg("TV %s: adb: the TV closed the connection (was the dialog refused?)", adbjob_tv);
+			goto done;
+		}
+		if (r == 0) {
+			if (offered) logmsg("TV %s: adb: no approval after %d s; the app was not launched", adbjob_tv, ADB_APPROVE_MS / 1000);
+			else logmsg("TV %s: adb: the TV did not answer the handshake", adbjob_tv);
+			goto done;
+		}
+		if (cmd == A_CNXN) break;
+		if (cmd == A_STLS) {
+			logmsg("TV %s: adb: the TV wants TLS pairing (wireless-debugging pairing mode); key auth cannot finish", adbjob_tv);
+			goto done;
+		}
+		if (cmd == A_AUTH && arg0 == ADB_AUTH_TOKEN) {
+			if (!signed_once) {
+				if (plen != 20) {
+					logmsg("TV %s: adb: challenge of %d bytes, expected 20", adbjob_tv, (int)plen);
+					goto done;
+				}
+				unsigned char sig[256];
+				if (!br_rsa_pkcs1_sign_get_default()(BR_HASH_OID_SHA1, pl, 20, adb_sk, sig)) {
+					logmsg("TV %s: adb: could not sign the challenge", adbjob_tv);
+					goto done;
+				}
+				if (adb_send(fd, A_AUTH, ADB_AUTH_SIGNATURE, 0, sig, sizeof sig) < 0) {
+					logmsg("TV %s: adb: could not send the signature", adbjob_tv);
+					goto done;
+				}
+				signed_once = 1;
+				continue;
+			}
+			if (!offered) {
+				/* The TV asked again: this key is not in its adb_keys. Offering the
+				 * public key raises "Allow USB debugging?" on the TV screen. */
+				char pub[768];
+				adb_b64(pub, adb_blob, sizeof adb_blob);
+				size_t pn = strlen(pub);
+				memcpy(pub + pn, " melodious-adb", 15);
+				if (adb_send(fd, A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, pub, pn + 15) < 0) {
+					logmsg("TV %s: adb: could not offer the public key", adbjob_tv);
+					goto done;
+				}
+				offered = 1;
+				approve_until = now_ms() + ADB_APPROVE_MS;
+				logmsg("TV %s: adb: the TV should show \"Allow USB debugging?\" now - tap Allow (and \"always allow from this computer\") so later launches need no approval", adbjob_tv);
+				continue;
+			}
+			continue;   /* further challenges while waiting for the tap: ignore */
+		}
+		logmsg("TV %s: adb: unexpected message 0x%08x during the handshake", adbjob_tv, cmd);
+		goto done;
+	}
+	logmsg("TV %s: adb: authenticated", adbjob_tv);
+
+	char svc[192];
+	int sn = snprintf(svc, sizeof svc, "shell:monkey -p %s 1", adbjob_pkg);
+	if (sn < 0 || (size_t)sn + 1 > sizeof svc) {
+		logmsg("TV %s: adb: the command does not fit", adbjob_tv);
+		goto done;
+	}
+	if (adb_send(fd, A_OPEN, 1, 0, svc, (size_t)sn + 1) < 0) {
+		logmsg("TV %s: adb: could not open the shell", adbjob_tv);
+		goto done;
+	}
+	logmsg("TV %s: adb: running monkey -p %s 1", adbjob_tv, adbjob_pkg);
+
+	/* Pump the stream until the TV closes it: collect the output (for the
+	 * log), acknowledge every WRITE (that is adb's whole flow control), and
+	 * do not answer the CLOSE (protocol.txt: recipients must not). */
+	long long stream_end = now_ms() + ADB_STREAM_MS;
+	uint32_t remote_id = 0;
+	unsigned char out[512];
+	size_t outn = 0;
+	int refused = 0;
+	while (now_ms() < stream_end) {
+		int tmo = (int)(stream_end - now_ms());
+		if (tmo > 1000) tmo = 1000;
+		int r = adb_recv(fd, tmo, &cmd, &arg0, &arg1, pl, sizeof pl, &plen);
+		if (r < 0) break;
+		if (r == 0) continue;
+		if (cmd == A_OKAY) {
+			if (!remote_id) remote_id = arg0;
+		} else if (cmd == A_WRTE) {
+			if (adb_send(fd, A_OKAY, 1, remote_id ? remote_id : arg0, "", 0) < 0) break;
+			for (size_t i = 0; i < plen && outn < sizeof out - 1; i++)
+				out[outn++] = pl[i] >= 0x20 && pl[i] < 0x7f ? pl[i] : ' ';
+		} else if (cmd == A_CLSE) {
+			if (!remote_id && arg0 == 0) refused = 1;   /* CLOSE(0, our id): the OPEN failed */
+			break;
+		}
+	}
+	out[outn] = 0;
+	if (outn) logmsg("TV %s: adb: monkey said: %s", adbjob_tv, out);
+	if (refused) {
+		logmsg("TV %s: adb: the TV refused the shell service", adbjob_tv);
+	} else if (remote_id) {
+		logmsg("TV %s: adb: launched %s", adbjob_tv, adbjob_pkg);
+		rc = 0;
+	} else {
+		logmsg("TV %s: adb: the TV never acknowledged the shell", adbjob_tv);
+	}
+
+done:
+	close(fd);
+	return rc;
+}
+
+/* The engine's launch:<package>: validate, then fork the job. One at a time;
+ * a second press while one runs is ignored (it is the same request anyway). */
+static int adb_launch_start(struct tv *t, const char *pkg) {
+	if (adbjob_pid > 0) {
+		logmsg("TV %s: an adb launch job is already running; ignoring", t->id);
+		return 0;
+	}
+	if (!pkg_ok(pkg)) {
+		logmsg("engine sent a bad package name: %s", pkg);
+		return 0;
+	}
+	struct in_addr chk;
+	if (inet_pton(AF_INET, t->host, &chk) != 1) {
+		logmsg("TV %s: no usable address for adb", t->id);
+		return 0;
+	}
+	snprintf(adbjob_tv, sizeof adbjob_tv, "%s", t->id);
+	snprintf(adbjob_host, sizeof adbjob_host, "%s", t->host);
+	snprintf(adbjob_pkg, sizeof adbjob_pkg, "%s", pkg);
+	fflush(logf);   /* the child must not repeat buffered log lines */
+	pid_t pid = fork();
+	if (pid == 0) _exit(adb_launch_child());
+	if (pid < 0) {
+		logmsg("TV %s: fork: %s", t->id, strerror(errno));
+		return 0;
+	}
+	adbjob_pid = pid;
+	logmsg("TV %s: adb launch job started (%s)", t->id, pkg);
+	return 1;
+}
+
+static void adbjob_poll(void) {
+	if (adbjob_pid <= 0) return;
+	int status;
+	pid_t r = waitpid(adbjob_pid, &status, WNOHANG);
+	if (r == 0) return;
+	adbjob_pid = 0;
+	/* the child logged the result; only a failure needs a word here */
+	if (!(r > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0)) logmsg("adb launch job failed");
 }
 
 static void inputs_free(struct inputs *in) {
@@ -2123,6 +2632,15 @@ static void http_handle(int fd) {
 		struct tv *t = tv_by_id(dev);
 		struct cmd c = { .dir = 3, .at = now_ms() };
 		int ok = 0;
+		if (t && !strncasecmp(name, "launch:", 7)) {
+			/* Start the app over adb: a forked job that can wait for an
+			 * approval tap, so it does not go through the command queue. */
+			ok = adb_launch_start(t, name + 7);
+			sb(&s, "{\"ok\":%s}", ok ? "true" : "false");
+			http_reply(fd, s.b);
+			if (!ok) logmsg("engine sent an unknown device or command: %s %s", dev, name);
+			return;
+		}
 		if (t && !strncasecmp(name, "app:", 4)) {
 			snprintf(c.link, sizeof c.link, "%s", name + 4);
 			ok = 1;
@@ -2421,6 +2939,7 @@ int main(int argc, char **argv) {
 	for (;;) {
 		long long now = now_ms();
 		identity_poll();
+		adbjob_poll();
 		if (pair.state == P_PREPARING && ident.ready) pair_begin_connect();
 		if (pair.state == P_PREPARING && !ident.ready && ident.keygen_pid <= 0) identity_ensure();
 		if (pair.state == P_CONNECTING && now - pair.started > 30000)
