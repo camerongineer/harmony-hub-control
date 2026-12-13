@@ -4024,7 +4024,14 @@ local WEBOS_BASE_COMMAND_NAMES = {
   "Red", "Green", "Yellow", "Blue",
   "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
   "Dash", "Record",
-  "Input HDMI 1", "Input HDMI 2", "Input HDMI 3", "Input HDMI 4"
+  "Input HDMI 1", "Input HDMI 2", "Input HDMI 3", "Input HDMI 4",
+  -- Picture modes (codex_webos PictureMode <name>; friendly names map to the
+  -- exact tokens the B8 accepts: Standard=normal, APS=eco, HDR Effect=hdrEffect,
+  -- ISF Expert Bright=expert1, ISF Expert Dark=expert2).
+  "PictureMode Vivid", "PictureMode Standard", "PictureMode APS",
+  "PictureMode Cinema", "PictureMode Sports", "PictureMode Game",
+  "PictureMode HDR Effect", "PictureMode Technicolor",
+  "PictureMode ISF Expert Bright", "PictureMode ISF Expert Dark"
 }
 local WEBOS_FAMILY = {
   label = "LG webOS TV", tag = "melodious-webos-", protocolName = "Melodious LG webOS TV",

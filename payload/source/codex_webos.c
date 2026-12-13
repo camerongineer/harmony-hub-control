@@ -1183,6 +1183,8 @@ struct tv {
 
 	unsigned seq;
 	char req_vol[24], req_inputs[24], req_apps[24], req_ptr[24], req_pwr[24], req_off[24];
+	char req_pic[24];   /* in-flight createAlert for a PictureMode command */
+	char picmode[48];   /* picture mode waiting for its alertId */
 
 	long long next_attempt, last_wol, waking_until;
 	int backoff;
@@ -1567,6 +1569,10 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 		} else if (t->req_off[0] && !strcmp(id, t->req_off)) {
 			logmsg("TV %s: PowerOff refused (%s)", t->id, err[0] ? err : "error");
 			t->standby = 0;
+		} else if (t->req_pic[0] && !strcmp(id, t->req_pic)) {
+			logmsg("TV %s: PictureMode createAlert refused (%s)", t->id, err[0] ? err : "error");
+			t->req_pic[0] = 0;
+			t->picmode[0] = 0;
 		} else {
 			DBG("TV %s: SSAP error on %s: %s", t->id, id, err);
 		}
@@ -1597,6 +1603,27 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 			if (j_obj_str(payload, pend, "socketPath", sp, sizeof sp) == 0 && sp[0]) {
 				tv_open_pointer(t, sp);
 			}
+		} else if (t->req_pic[0] && !strcmp(id, t->req_pic)) {
+			/* PictureMode: the alert is up; close it the instant we have its id so
+			 * the embedded onclose luna call sets the picture mode (~15 ms flash). */
+			t->req_pic[0] = 0;
+			char alert_id[64] = "";
+			if (t->picmode[0] &&
+			    j_obj_str(payload, pend, "alertId", alert_id, sizeof alert_id) == 0 && alert_id[0]) {
+				char close_payload[96];
+				snprintf(close_payload, sizeof close_payload, "{\"alertId\":\"%s\"}", alert_id);
+				char close_id[24];
+				tv_next_req(t, "picclose", close_id);
+				if (ssap_send_request(t->c, close_id, "ssap://system.notifications/closeAlert",
+				                       close_payload) < 0) {
+					logmsg("TV %s: PictureMode closeAlert failed to send", t->id);
+				}
+				DBG("TV %s: PictureMode %s applied (alert closed)", t->id, t->picmode);
+			} else {
+				logmsg("TV %s: PictureMode createAlert returned no alertId", t->id);
+				t->picmode[0] = 0;
+			}
+			t->picmode[0] = 0;
 		}
 	}
 }
@@ -1873,6 +1900,32 @@ static int parse_input_id(const char *cmd, char out[32]) {
 	return 0;
 }
 
+/* Picture-mode aliases: acceptable command words -> the exact token the TV's
+ * settingsservice expects (display is the menu label, kept for reference).
+ * Verified on a B8 OLED: the menu label "Standard" is the token "normal",
+ * "APS" is "eco", and the TV silently ignores tokens outside this list. */
+static const struct {
+	const char *alias;
+	const char *token;
+	const char *display;
+} PICMODE_ALIASES[] = {
+	{ "vivid",       "vivid",       "Vivid" },
+	{ "standard",    "normal",      "Standard" },
+	{ "normal",      "normal",      "Standard" },
+	{ "aps",         "eco",         "APS" },
+	{ "eco",         "eco",         "APS" },
+	{ "cinema",      "cinema",      "Cinema" },
+	{ "sports",      "sports",      "Sports" },
+	{ "game",        "game",        "Game" },
+	{ "hdreffect",   "hdrEffect",   "HDR Effect" },
+	{ "hdr effect",  "hdrEffect",   "HDR Effect" },
+	{ "technicolor", "technicolor", "Technicolor" },
+	{ "expert1",     "expert1",     "ISF Expert (Bright Room)" },
+	{ "expert2",     "expert2",     "ISF Expert (Dark Room)" },
+	{ "isf expert bright", "expert1", "ISF Expert (Bright Room)" },
+	{ "isf expert dark",   "expert2", "ISF Expert (Dark Room)" },
+};
+
 /* Execute one command immediately on a TV. Returns 0 on success, -1 with err set on failure. */
 static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errlen) {
 	if (!t) { snprintf(err, errlen, "Unknown webOS TV."); return -1; }
@@ -2083,6 +2136,74 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 		}
 		snprintf(err, errlen, "Unknown app command '%s' on %s (refresh apps while TV is on).", cmd, t->name);
 		return -1;
+	}
+
+	/* Picture mode: "PictureMode <mode>". settingsservice/setSystemSettings is
+	 * permission-locked (401) for third-party clients, but the notification
+	 * service may call it, so the set is smuggled through an alert: createAlert
+	 * carries onclose/onfail/onClick handlers pointing at that luna call, and
+	 * closing the alert fires one. The alert is closed the moment its id
+	 * arrives (a single ~15 ms frame, invisible in practice). */
+	if (!strncasecmp(cmd, "PictureMode ", 12)) {
+		const char *mode = cmd + 12;
+		while (*mode == ' ') mode++;
+		char name[48];
+		size_t nlen = strlen(mode);
+		while (nlen > 0 && mode[nlen - 1] == ' ') nlen--;
+		if (nlen == 0 || nlen >= sizeof name) {
+			snprintf(err, errlen, "PictureMode needs a mode name, e.g. \"PictureMode Cinema\".");
+			return -1;
+		}
+		memcpy(name, mode, nlen);
+		name[nlen] = 0;
+
+		/* Whitelist: map friendly names to the exact tokens the TV expects.
+		 * (Menu label "Standard" is the token "normal", "APS" is "eco";
+		 * the TV silently ignores tokens outside this list.) */
+		const char *token = NULL;
+		for (size_t i = 0; i < sizeof PICMODE_ALIASES / sizeof PICMODE_ALIASES[0]; i++) {
+			if (!strcasecmp(name, PICMODE_ALIASES[i].alias)) {
+				token = PICMODE_ALIASES[i].token;
+				break;
+			}
+		}
+		if (!token) {
+			snprintf(err, errlen,
+			         "Unknown picture mode '%s'. Try one of: Vivid, Standard, APS, "
+			         "Cinema, Sports, Game, HDR Effect, Technicolor, "
+			         "ISF Expert Bright, ISF Expert Dark.",
+			         name);
+			return -1;
+		}
+		if (t->req_pic[0]) {
+			snprintf(err, errlen, "PictureMode busy: a mode switch is in flight, retry in a moment.");
+			return -1;
+		}
+
+		const char *luna = "luna://com.webos.settingsservice/setSystemSettings";
+		char params[128];
+		snprintf(params, sizeof params,
+		         "{\"category\":\"picture\",\"settings\":{\"pictureMode\":\"%s\"}}", token);
+		char payload[704];
+		snprintf(payload, sizeof payload,
+		         "{\"message\":\" \","
+		         "\"buttons\":[{\"label\":\"\",\"onClick\":\"%s\",\"params\":%s}],"
+		         "\"onclose\":{\"uri\":\"%s\",\"params\":%s},"
+		         "\"onfail\":{\"uri\":\"%s\",\"params\":%s}}",
+		         luna, params, luna, params, luna, params);
+
+		snprintf(t->picmode, sizeof t->picmode, "%s", token);
+		tv_next_req(t, "pic", t->req_pic);
+		if (ssap_send_request(t->c, t->req_pic, "ssap://system.notifications/createAlert",
+		                      payload) < 0) {
+			snprintf(err, errlen, "Failed to queue PictureMode.");
+			t->req_pic[0] = 0;
+			t->picmode[0] = 0;
+			return -1;
+		}
+		DBG("TV %s: PictureMode %s queued", t->id, token);
+		t->cmds++;
+		return 0;
 	}
 
 	/* Pointer-socket remote navigation keys */
