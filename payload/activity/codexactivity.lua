@@ -7010,6 +7010,440 @@ local function installButtonCommandHook()
   return true
 end
 
+-- Repeat while held, for the screenless remotes' directional keys. On the
+-- RF path the engine answers a hold only for a key with a long-press
+-- action -- once, at the 2nd hold (~600 ms in) -- and drops the holds of a
+-- plain key, so holding VolumeUp sends one command however long the key is
+-- held. The old Harmony repeated until the key was released. This hook
+-- answers the whole press-hold-release of a repeatable key itself: the
+-- press fires at once, then the hub repeats it at its own pace until the
+-- release. The remote's RF hold pulses only mark the key down and up --
+-- they do not pace the repeat: on this hub they arrive about every 220 ms
+-- at best, and answering each one cost the engine its own ~180 ms, which
+-- is far slower than the old feel. The command goes through the stock
+-- hold action, as a favorite's action tile does (#310).
+-- Scope: the keys named below, on a remote that is not a home-control
+-- remote -- 16422 and 16417 keep the hook above for their own keys. A key
+-- whose press is not a plain device command keeps the engine's handling,
+-- tap and hold included.
+-- The main chunk is at Lua's 200-local limit, so the feature is a module
+-- field, like the public functions: it takes no local of its own.
+keyRepeat = {
+  keys = {
+    VolumeUp = true,
+    VolumeDown = true,
+    ChannelUp = true,
+    ChannelDown = true,
+    DirectionUp = true,
+    DirectionDown = true,
+    DirectionLeft = true,
+    DirectionRight = true,
+  },
+  -- Keys held down rather than repeated: the press sends a key down and the
+  -- release sends the key up, so the TV sees a genuine long press (a held OK
+  -- opens the menu it opens). The engine fires one tap for a press and a hold
+  -- alike, so it cannot express the hold; the daemon reads Name:start /
+  -- Name:end, which the engine's command path cannot send (it only knows the
+  -- commands the map defines). These go straight to the daemon instead. Only
+  -- OK so far; a key whose press is not a plain device command, or whose
+  -- device is not an Android TV one, keeps the engine's handling.
+  holdKeys = {
+    Select = true,
+  },
+  -- The held-down keys right now (holdKeys), per equadId .. buttonKey.
+  down = {},
+  -- deviceId -> the daemon's id (the device's {d} token), from DeviceList;
+  -- nil until the first held key reads it. A re-pair changes a token, and a
+  -- hub restart clears this.
+  daemonIds = nil,
+  -- Milliseconds from a press to its first repeat, and between the repeats
+  -- after that. The steps go out as tasks of their own, so the pace is not
+  -- held up by the step's dispatch (the stock hold action waits ~180 ms
+  -- between its press and its release).
+  initialMs = 430,
+  paceMs = 125,
+  -- A hold stops after this many milliseconds even if its release never
+  -- arrives (an RF glitch): a runaway repeat cannot last forever.
+  maxHoldMs = 30000,
+  -- The repeatable keys held right now, per equadId .. buttonKey: equad,
+  -- key, warned (the one dispatch failure a held key may report), since
+  -- (the press time; the cap skips a slot the clock could not stamp).
+  held = {},
+  -- The deadline of the next step batch and the running repeat task.
+  nextDue = nil,
+  task = nil,
+}
+
+-- The press command of a repeatable key, as the stock hold action takes it.
+-- nil when the press is not a plain device command: the engine keeps it.
+function keyRepeat.pressCommand(maps, key)
+  local button = resolveButton(maps, key)
+  local action = type(button) == "table" and type(button.actions) == "table" and
+      button.actions[1] or nil
+  if type(action) ~= "table" or action.name ~= "SendCommand" or
+      type(action.parameters) ~= "table" then
+    return nil
+  end
+  local deviceId = action.parameters.DeviceId
+  local command = action.parameters.Command
+  if deviceId == nil or deviceId == "" or type(command) ~= "string" or command == "" then
+    return nil
+  end
+  return tostring(deviceId), command
+end
+
+-- The answer for a verb of a repeatable key, or nil to let the engine
+-- handle it. handler is the engine's activity API handler, as the installer
+-- captured it: the repeat needs its processHoldAction. params is the key
+-- event's, or nil for a repeat step, which has no client of its own.
+function keyRepeat.dispatch(handler, params, deviceId, command)
+  local clientId = type(params) == "table" and params.clientId or nil
+  local answer = handler.processHoldAction("harmony.engine?holdaction", "holdaction", {
+    status = "pressrelease",
+    count = 1,
+    clientId = clientId,
+    action = json.encode({type = "IRCommand", deviceId = deviceId, command = command})
+  })
+  local data = type(answer) == "table" and answer.data or nil
+  if type(data) ~= "table" or tostring(data.errorCode) ~= "200" then
+    return false, tostring(type(data) == "table" and data.errorString or "no answer")
+  end
+  return true
+end
+
+-- One repeat step, in a task of its own. The stock hold action waits between
+-- its press and its release (~180 ms on this hub), and that wait must not
+-- hold up the pace: the repeat task spawns the steps, the step tasks carry
+-- them, and the engine runs their waits in parallel. A step checks its slot
+-- before firing, so a release landing between the spawn and the run skips it.
+function keyRepeat.spawnStep(handler, slot, held, deviceId, command)
+  local started = system.addTask("codexactivity-key-repeat-step", function()
+    if keyRepeat.held[slot] ~= held then
+      return -- released or replaced before the step ran
+    end
+    local ran, fired, why = pcall(keyRepeat.dispatch, handler, nil, deviceId, command)
+    if not ran or not fired then
+      if not held.warned then
+        -- Warnings and errors write crash logs on the hub: notice once.
+        held.warned = true
+        log.notice("codexactivity: key repeat dispatch failed: " ..
+          tostring(ran and why or fired))
+      end
+    end
+  end)
+  if started == nil then
+    if not held.warned then
+      held.warned = true
+      log.notice("codexactivity: key repeat step task could not start")
+    end
+  end
+end
+
+-- One cycle of the repeat: drop holds that reached the cap, fire every held
+-- key once, and set the next deadline. Returns false when no key is held and
+-- the task can stop. The slots are snapshotted first, so a release landing
+-- mid-cycle skips its key instead of breaking the walk.
+function keyRepeat.cycle(handler)
+  local now = nowMillis() or 0
+  local slots = {}
+  for slot in pairs(keyRepeat.held) do
+    slots[#slots + 1] = slot
+  end
+  local any = false
+  for _, slot in ipairs(slots) do
+    local held = keyRepeat.held[slot]
+    if held ~= nil then
+      if held.since ~= nil and now >= held.since + keyRepeat.maxHoldMs then
+        keyRepeat.held[slot] = nil
+        log.notice("codexactivity: key repeat stopped after " .. tostring(held.key) ..
+          " was held past the cap")
+      else
+        any = true
+      end
+    end
+  end
+  if not any then
+    return false
+  end
+  for _, slot in ipairs(slots) do
+    local held = keyRepeat.held[slot]
+    -- A slot younger than the initial delay has not earned a repeat yet: a
+    -- task woken early by a re-press of another key must not fire it at once.
+    if held ~= nil and now >= (held.since or 0) + keyRepeat.initialMs then
+      local deviceId, command = keyRepeat.pressCommand(homeControlMaps(held.equad), held.key)
+      if deviceId ~= nil then
+        keyRepeat.spawnStep(handler, slot, held, deviceId, command)
+      end
+    end
+  end
+  local due = keyRepeat.nextDue or now
+  local after = due + keyRepeat.paceMs
+  now = nowMillis() or 0
+  if after < now then
+    after = now -- the batch overran the pace: the next one goes out at once
+  end
+  keyRepeat.nextDue = after
+  return true
+end
+
+-- Start the repeat task unless one is already running. The task sleeps until
+-- the next step deadline (keyRepeat.nextDue, which the callers set), spawns
+-- the steps of every held key per cycle, and stops when no key is held.
+function keyRepeat.ensureTask(handler)
+  if keyRepeat.task and system.taskStatus(keyRepeat.task) ~= "dead" then
+    return true
+  end
+  local started = system.addTask("codexactivity-key-repeat", function()
+    while not stopRequested and not melodiousOff() do
+      local wait = (keyRepeat.nextDue or 0) - (nowMillis() or 0)
+      if wait > 0 then
+        system.sleep(wait)
+      end
+      local ok, again = pcall(keyRepeat.cycle, handler)
+      if not ok then
+        log.error("codexactivity: key repeat task failed:", tostring(again))
+        keyRepeat.held = {}
+        keyRepeat.task = nil
+        return
+      end
+      if not again then
+        keyRepeat.task = nil
+        return
+      end
+    end
+    keyRepeat.task = nil
+    keyRepeat.held = {}
+  end)
+  if started == nil then
+    log.notice("codexactivity: key repeat task could not start")
+    return false
+  end
+  keyRepeat.task = started
+  return true
+end
+
+-- The daemon's id for a hub device: the device's {d} token (an Android TV id
+-- such as androidtv0d39aaa6), which the protocol fills into the request body.
+-- Read from DeviceList once and kept; nil when the device has no such token.
+function keyRepeat.daemonId(deviceId)
+  local cache = keyRepeat.daemonIds
+  if cache == nil then
+    cache = {}
+    local ok, snap = pcall(resourceSnapshot, "DeviceList")
+    local list = ok and type(snap) == "table" and type(snap.resource) == "table" and
+        snap.resource.DevicesWithFeatures or nil
+    if type(list) == "table" then
+      for _, entry in ipairs(list) do
+        local device = type(entry) == "table" and type(entry.Device) == "table" and
+            entry.Device or nil
+        local id = device ~= nil and tostring(device["Id-"] or "") or nil
+        local tokens = device ~= nil and type(device.Tokens) == "table" and
+            device.Tokens.Parameters or nil
+        if id ~= nil and id ~= "" and type(tokens) == "table" then
+          for _, token in ipairs(tokens) do
+            if type(token) == "table" and token.Key == "{d}" and token.Value ~= nil then
+              cache[id] = tostring(token.Value)
+            end
+          end
+        end
+      end
+    end
+    keyRepeat.daemonIds = cache
+  end
+  return cache[deviceId]
+end
+
+-- One command to the Android TV daemon, which answers 200 at once and queues
+-- the key (the key itself waits for the TV connection). Name:start holds a key
+-- down and Name:end releases it. True only when the daemon took the command:
+-- it answers 200 even for an id or a name it does not know, with ok false.
+function keyRepeat.postDaemon(deviceId, command)
+  local body = json.encode({device = deviceId, command = command})
+  local httpOk, http = pcall(require, "socket.http")
+  local ltnOk, ltn12 = pcall(require, "ltn12")
+  if not httpOk or not ltnOk or type(http) ~= "table" or type(http.request) ~= "function" or
+      type(ltn12) ~= "table" or type(ltn12.sink) ~= "table" or type(ltn12.source) ~= "table" then
+    return false
+  end
+  local response = {}
+  local ok, code = pcall(http.request, {
+    url = "http://127.0.0.1:8095/cmd", -- the Android TV daemon's endpoint
+    method = "POST",
+    headers = {["content-type"] = "application/json",
+               ["content-length"] = tostring(string.len(body))},
+    timeout = 2,
+    source = ltn12.source.string(body),
+    sink = ltn12.sink.table(response),
+  })
+  if not ok or tonumber(code) ~= 200 then
+    return false
+  end
+  return table.concat(response):find('"ok"%s*:%s*true') ~= nil
+end
+
+-- The answer for a held-down key, or nil to let the engine handle it. The
+-- press sends the key down and the release sends it up; the holds in between
+-- are answered so the engine does not fire its own single tap. A press the
+-- daemon will not take goes back to the engine, so OK never stops working.
+function keyRepeat.answerHold(cmd, verb, params, equad, key)
+  local deviceId, command = keyRepeat.pressCommand(homeControlMaps(equad), key)
+  if deviceId == nil then
+    return nil
+  end
+  local tvId = keyRepeat.daemonId(deviceId)
+  if tvId == nil or string.sub(tvId, 1, 9) ~= "androidtv" then
+    return nil
+  end
+  local slot = equad .. key
+  if verb == "press" then
+    -- A hold of this key whose release never arrived would leave it down;
+    -- let it up before pressing again.
+    if keyRepeat.down[slot] ~= nil then
+      keyRepeat.postDaemon(tvId, command .. ":end")
+    end
+    keyRepeat.down[slot] = {equad = equad, key = key}
+    if not keyRepeat.postDaemon(tvId, command .. ":start") then
+      keyRepeat.down[slot] = nil
+      log.notice("codexactivity: " .. key .. " long press could not reach the TV daemon")
+      return nil -- the engine takes the press as it would without this hook
+    end
+    return connect.createResponse(cmd, "200", "OK", nil)
+  end
+  if verb == "hold" then
+    if keyRepeat.down[slot] ~= nil then
+      return connect.createResponse(cmd, "200", "OK", nil) -- the key stays down
+    end
+    return nil
+  end
+  if verb == "release" then
+    if keyRepeat.down[slot] ~= nil then
+      keyRepeat.down[slot] = nil
+      if not keyRepeat.postDaemon(tvId, command .. ":end") then
+        log.notice("codexactivity: " .. key .. " long press release could not reach the TV daemon")
+      end
+      return connect.createResponse(cmd, "200", "OK", nil)
+    end
+    return nil
+  end
+  return nil
+end
+
+function keyRepeat.answer(handler, cmd, verb, params)
+  local equad = tostring(params.equadId)
+  if HOME_REMOTES[equad] then
+    return nil
+  end
+  local key = params.buttonKey
+  if keyRepeat.holdKeys[key] then
+    return keyRepeat.answerHold(cmd, verb, params, equad, key)
+  end
+  if not keyRepeat.keys[key] then
+    return nil
+  end
+  -- Bring-up diagnostic, notice-level and throttled per key: the verbs an
+  -- eligible key delivers and what the map lookup finds. Goes away once the
+  -- repeat is proven on a hub without home keys.
+  local diag = keyRepeat.diag
+  if diag == nil then
+    diag = {}
+    keyRepeat.diag = diag
+  end
+  diag[key] = (diag[key] or 0) + 1
+  if diag[key] <= 30 then
+    local diagDevice, diagCommand = keyRepeat.pressCommand(homeControlMaps(equad), key)
+    log.notice("codexactivity: key repeat diag " .. tostring(verb) .. " equad=" .. equad ..
+      " key=" .. tostring(key) .. " account=" .. tostring(engineAccount ~= nil) ..
+      " maps=" .. tostring(#homeControlMaps(equad)) .. " press=" ..
+      tostring(diagDevice) .. "/" .. tostring(diagCommand))
+  end
+  local slot = equad .. key
+  if verb == "press" then
+    local deviceId, command = keyRepeat.pressCommand(homeControlMaps(equad), key)
+    if deviceId == nil then
+      return nil
+    end
+    -- The slot goes in before the press fires, and its deadline with it:
+    -- the stock hold action's press-to-release wait yields, so a quick
+    -- tap's release can arrive and be processed while the press is still
+    -- dispatching. A slot made afterwards would outlive its release, and
+    -- the repeat task would fire a step nobody asked for -- the extra
+    -- input rapid taps used to show.
+    local mine = {
+      equad = equad, key = key, warned = false, since = nowMillis(),
+    }
+    keyRepeat.held[slot] = mine
+    keyRepeat.nextDue = (mine.since or 0) + keyRepeat.initialMs
+    local ran, ok, why = pcall(keyRepeat.dispatch, handler, params, deviceId, command)
+    if not ran or not ok then
+      if keyRepeat.held[slot] == mine then
+        keyRepeat.held[slot] = nil
+      end
+      if not ran then
+        -- An error inside the hook: the wrapper reports it, and the engine
+        -- takes the press as it would without this hook. The slot must not
+        -- outlive the press -- a leaked slot would fire as a ghost step
+        -- once another press starts the repeat task.
+        error(why, 0)
+      end
+      -- The engine takes the press as it would without this hook.
+      log.notice("codexactivity: key repeat could not fire " .. command ..
+        " on device " .. deviceId .. ": " .. why)
+      return nil
+    end
+    if keyRepeat.held[slot] == mine and not keyRepeat.ensureTask(handler) then
+      -- No repeat without a task: the key keeps its one press, and the
+      -- engine takes the rest of the gesture as it would without this hook.
+      keyRepeat.held[slot] = nil
+    end
+    return connect.createResponse(cmd, "200", "OK", nil)
+  end
+  local held = keyRepeat.held[slot]
+  if verb == "hold" then
+    if held == nil then
+      return nil
+    end
+    -- The RF pulse only says the key is still down: the repeat task paces
+    -- the steps, so this fires nothing. A task that stopped while the key
+    -- is still held starts again.
+    if keyRepeat.task == nil or system.taskStatus(keyRepeat.task) == "dead" then
+      keyRepeat.nextDue = (nowMillis() or 0) + keyRepeat.paceMs
+      keyRepeat.ensureTask(handler)
+    end
+    return connect.createResponse(cmd, "200", "OK", nil)
+  end
+  if verb == "release" and held ~= nil then
+    keyRepeat.held[slot] = nil
+    return connect.createResponse(cmd, "200", "OK", nil)
+  end
+  return nil
+end
+
+-- A failure here must never cost the remote its keys: the engine then
+-- handles the key as it would without this hook.
+function keyRepeat.command(original, handler)
+  return function(cmd, verb, params)
+    local ok, answer = pcall(keyRepeat.answer, handler, cmd, verb, params)
+    if not ok then
+      log.error("codexactivity: key repeat failed:", tostring(answer))
+    elseif answer ~= nil then
+      return answer
+    end
+    return original(cmd, verb, params)
+  end
+end
+
+function keyRepeat.install()
+  local ok, handler = pcall(require, "tasks.harmonyengine.apihandler.activity")
+  if not ok or type(handler) ~= "table" or handler.codexKeyRepeatHook or
+      type(handler.processButtonCommand) ~= "function" or
+      type(handler.processHoldAction) ~= "function" then
+    return false
+  end
+  handler.processButtonCommand = keyRepeat.command(handler.processButtonCommand, handler)
+  handler.codexKeyRepeatHook = true
+  return true
+end
+
 -- Whether the hub's MapList gives the Companion's root map home keys.
 local function hasRootHomeKeys()
   local text = readFile(MAP_LIST_FILE) or ""
@@ -7118,25 +7552,34 @@ function remoteImages.favoriteActions.install()
 end
 
 -- The engine loaded MapList before this plugin started, so the root keys
--- are already gone: one MapList reload brings them back.
+-- are already gone: one MapList reload brings them back. That load is also
+-- the first one the key hook above sees, and it is where the account the
+-- repeat reads the remote's keys from gets remembered -- so the reload is
+-- asked for when the repeat can use it too, not only on a home-remote hub.
 local function installHomeControlHooks()
   local keysOk, keysInstalled = pcall(installRootHomeKeysHook)
   if not keysOk then
     log.error("codexactivity: home-control key hook failed:", tostring(keysInstalled))
   elseif keysInstalled then
     log.notice("codexactivity: home-control key hook installed")
-    if hasRootHomeKeys() then
-      local requested, requestError = requestResourceReload("MapList")
-      if not requested then
-        log.warning("codexactivity: MapList reload request failed:", tostring(requestError))
-      end
-    end
   end
   local commandOk, commandInstalled = pcall(installButtonCommandHook)
   if not commandOk then
     log.error("codexactivity: home-control command hook failed:", tostring(commandInstalled))
   elseif commandInstalled then
     log.notice("codexactivity: home-control command hook installed")
+  end
+  local repeatOk, repeatInstalled = pcall(keyRepeat.install)
+  if not repeatOk then
+    log.error("codexactivity: key repeat hook failed:", tostring(repeatInstalled))
+  elseif repeatInstalled then
+    log.notice("codexactivity: key repeat hook installed")
+  end
+  if keysInstalled and (hasRootHomeKeys() or repeatInstalled) then
+    local requested, requestError = requestResourceReload("MapList")
+    if not requested then
+      log.warning("codexactivity: MapList reload request failed:", tostring(requestError))
+    end
   end
 end
 
