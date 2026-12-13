@@ -7340,22 +7340,6 @@ function keyRepeat.answer(handler, cmd, verb, params)
   if not keyRepeat.keys[key] then
     return nil
   end
-  -- Bring-up diagnostic, notice-level and throttled per key: the verbs an
-  -- eligible key delivers and what the map lookup finds. Goes away once the
-  -- repeat is proven on a hub without home keys.
-  local diag = keyRepeat.diag
-  if diag == nil then
-    diag = {}
-    keyRepeat.diag = diag
-  end
-  diag[key] = (diag[key] or 0) + 1
-  if diag[key] <= 30 then
-    local diagDevice, diagCommand = keyRepeat.pressCommand(homeControlMaps(equad), key)
-    log.notice("codexactivity: key repeat diag " .. tostring(verb) .. " equad=" .. equad ..
-      " key=" .. tostring(key) .. " account=" .. tostring(engineAccount ~= nil) ..
-      " maps=" .. tostring(#homeControlMaps(equad)) .. " press=" ..
-      tostring(diagDevice) .. "/" .. tostring(diagCommand))
-  end
   local slot = equad .. key
   if verb == "press" then
     local deviceId, command = keyRepeat.pressCommand(homeControlMaps(equad), key)
