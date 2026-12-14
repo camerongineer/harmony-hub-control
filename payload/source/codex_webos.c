@@ -63,7 +63,7 @@
 #define ENGINE_PORT 8096
 #define DEFAULT_WS_PORT 3000
 #define DEFAULT_WSS_PORT 3001
-#define LOG_CAP (64 * 1024)
+#define LOG_CAP (256 * 1024)
 #define WS_RX_INIT 16384
 #define WS_RX_MAX (128 * 1024)
 /* Receive buffer cap: one maximal frame plus the partial frame/TLS record after it. */
@@ -75,6 +75,10 @@
 #define PAIR_PROMPT_TIMEOUT_MS 60000
 #define WOL_WAKE_WINDOW_MS 25000
 #define WOL_REPEAT_MS 4000
+/* Periodic getPowerState re-query while the socket is alive: the standby flag
+ * is only corrected by registration and subscription pushes, so a missed push
+ * could wedge it at 1 forever. Re-asking every 2 minutes makes it self-heal. */
+#define PWR_RESYNC_MS (2 * 60 * 1000)
 
 /* ================================================================== options, log */
 
@@ -1185,8 +1189,14 @@ struct tv {
 	char req_vol[24], req_inputs[24], req_apps[24], req_ptr[24], req_pwr[24], req_off[24];
 	char req_pic[24];   /* in-flight createAlert for a PictureMode command */
 	char picmode[48];   /* picture mode waiting for its alertId */
+	/* Fan-out queue: one alert write per signal range (SDR, HDR, DV). The B8
+	 * keeps separate picture-mode memory per range, so a mode that exists in
+	 * several ranges is written to each, one alert cycle at a time. */
+	char pic_q[3][48];
+	int  pic_n, pic_i;
 
 	long long next_attempt, last_wol, waking_until;
+	long long next_pwr_q; /* next periodic getPowerState re-sync (0 = not armed) */
 	int backoff;
 	unsigned long cmds, connects;
 };
@@ -1492,6 +1502,15 @@ static void tv_flush_pending(struct tv *t) {
 	if (n) logmsg("TV %s: sent %d held command(s) after waking", t->id, n);
 }
 
+/* One-shot getPowerState query. Reuses the subscription's req_pwr id so the
+ * reply flows through tv_parse_power exactly like a push does. Used to
+ * re-sync a possibly stale standby flag: periodically, and alongside WoL. */
+static void tv_power_query(struct tv *t) {
+	if (!t->registered || !t->c || t->c->fd < 0 || !t->req_pwr[0]) return;
+	ssap_send_request(t->c, t->req_pwr,
+	                  "ssap://com.webos.service.tvpower/power/getPowerState", NULL);
+}
+
 /* getPowerState: "Active", "Screen Off" and "Screen Saver" are on; "Active
  * Standby", "Suspend" and "Power Off" (or a pending request for one) are off. */
 static void tv_parse_power(struct tv *t, const char *payload, const char *pend) {
@@ -1509,6 +1528,8 @@ static void tv_parse_power(struct tv *t, const char *payload, const char *pend) 
 		tv_flush_pending(t);
 	}
 }
+
+static int pic_write_start(struct tv *t, const char *token, char *err, size_t errlen);
 
 static void tv_ws_up(void *owner) {
 	struct tv *t = owner;
@@ -1549,6 +1570,7 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 		if (t->proto == PROTO_AUTO) t->prefer_ws = t->c->use_tls ? 0 : 1;
 		tv_next_req(t, "pwr", t->req_pwr);
 		ssap_send(t->c, "subscribe", t->req_pwr, "ssap://com.webos.service.tvpower/power/getPowerState", NULL);
+		t->next_pwr_q = now_ms() + PWR_RESYNC_MS;
 		tv_request_metadata(t);
 		return;
 	}
@@ -1573,6 +1595,7 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 			logmsg("TV %s: PictureMode createAlert refused (%s)", t->id, err[0] ? err : "error");
 			t->req_pic[0] = 0;
 			t->picmode[0] = 0;
+			t->pic_n = t->pic_i = 0;
 		} else {
 			DBG("TV %s: SSAP error on %s: %s", t->id, id, err);
 		}
@@ -1605,7 +1628,9 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 			}
 		} else if (t->req_pic[0] && !strcmp(id, t->req_pic)) {
 			/* PictureMode: the alert is up; close it the instant we have its id so
-			 * the embedded onclose luna call sets the picture mode (~15 ms flash). */
+			 * the embedded onclose luna call sets the picture mode (~15 ms flash).
+			 * Fan-out: when more range writes are queued, the close of this one
+			 * hands over to the next createAlert. */
 			t->req_pic[0] = 0;
 			char alert_id[64] = "";
 			if (t->picmode[0] &&
@@ -1624,6 +1649,17 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 				t->picmode[0] = 0;
 			}
 			t->picmode[0] = 0;
+			if (t->pic_i + 1 < t->pic_n) {
+				t->pic_i++;
+				char perr[160] = "";
+				if (pic_write_start(t, t->pic_q[t->pic_i], perr, sizeof perr) < 0) {
+					logmsg("TV %s: PictureMode fan-out stopped at %d/%d: %s",
+					       t->id, t->pic_i + 1, t->pic_n, perr);
+					t->pic_n = t->pic_i = 0;
+				}
+			} else {
+				t->pic_n = t->pic_i = 0;
+			}
 		}
 	}
 }
@@ -1635,6 +1671,10 @@ static void tv_lost(struct tv *t, const char *why) {
 	if (t->ptr && t->ptr->fd >= 0) ws_close(t->ptr, "control lost");
 	t->registered = 0;
 	t->ptr_ready = 0;
+	/* A disconnect mid-fan-out must not leave the PictureMode busy-guard set. */
+	t->req_pic[0] = 0;
+	t->picmode[0] = 0;
+	t->pic_n = t->pic_i = 0;
 	snprintf(t->last_err, sizeof t->last_err, "%s", why ? why : "disconnected");
 	if (was_reg) logmsg("TV %s: disconnected (%s)", t->id, t->last_err);
 
@@ -1901,30 +1941,69 @@ static int parse_input_id(const char *cmd, char out[32]) {
 }
 
 /* Picture-mode aliases: acceptable command words -> the exact token the TV's
- * settingsservice expects (display is the menu label, kept for reference).
+ * settingsservice expects, one per signal range (SDR / HDR / DV). The B8 keeps
+ * separate picture-mode memory for each range, so a mode that exists in
+ * several ranges is written to all of them (SDR first, then HDR, then DV).
  * Verified on a B8 OLED: the menu label "Standard" is the token "normal",
- * "APS" is "eco", and the TV silently ignores tokens outside this list. */
+ * "APS" is "eco", and the TV silently ignores tokens outside this list.
+ * HDR/DV tokens follow LG's naming (hdr* / dolbyHdr*); "Cinema Home" is the
+ * cinemaBright family. NULL means that range has no equivalent mode: skip it. */
 static const struct {
 	const char *alias;
-	const char *token;
+	const char *sdr;
+	const char *hdr;
+	const char *dv;
 	const char *display;
 } PICMODE_ALIASES[] = {
-	{ "vivid",       "vivid",       "Vivid" },
-	{ "standard",    "normal",      "Standard" },
-	{ "normal",      "normal",      "Standard" },
-	{ "aps",         "eco",         "APS" },
-	{ "eco",         "eco",         "APS" },
-	{ "cinema",      "cinema",      "Cinema" },
-	{ "sports",      "sports",      "Sports" },
-	{ "game",        "game",        "Game" },
-	{ "hdreffect",   "hdrEffect",   "HDR Effect" },
-	{ "hdr effect",  "hdrEffect",   "HDR Effect" },
-	{ "technicolor", "technicolor", "Technicolor" },
-	{ "expert1",     "expert1",     "ISF Expert (Bright Room)" },
-	{ "expert2",     "expert2",     "ISF Expert (Dark Room)" },
-	{ "isf expert bright", "expert1", "ISF Expert (Bright Room)" },
-	{ "isf expert dark",   "expert2", "ISF Expert (Dark Room)" },
+	{ "vivid",       "vivid",       "hdrVivid",        "dolbyHdrVivid",        "Vivid" },
+	{ "standard",    "normal",      "hdrStandard",     "dolbyHdrStandard",     "Standard" },
+	{ "normal",      "normal",      "hdrStandard",     "dolbyHdrStandard",     "Standard" },
+	{ "aps",         "eco",         NULL,              NULL,                   "APS" },
+	{ "eco",         "eco",         NULL,              NULL,                   "APS" },
+	{ "cinema",      "cinema",      "hdrCinema",       "dolbyHdrCinema",       "Cinema" },
+	{ "cinema home",     "cinema",  "hdrCinemaBright", "dolbyHdrCinemaBright", "Cinema (Home)" },
+	{ "cinema (home)",   "cinema",  "hdrCinemaBright", "dolbyHdrCinemaBright", "Cinema (Home)" },
+	{ "cinemahome",  "cinema",      "hdrCinemaBright", "dolbyHdrCinemaBright", "Cinema (Home)" },
+	{ "cinema bright",   "cinema",  "hdrCinemaBright", "dolbyHdrCinemaBright", "Cinema (Home)" },
+	{ "sports",      "sports",      NULL,              NULL,                   "Sports" },
+	{ "game",        "game",        "hdrGame",         "dolbyHdrGame",         "Game" },
+	{ "hdreffect",   "hdrEffect",   NULL,              NULL,                   "HDR Effect" },
+	{ "hdr effect",  "hdrEffect",   NULL,              NULL,                   "HDR Effect" },
+	{ "technicolor", "technicolor", NULL,              NULL,                   "Technicolor" },
+	{ "expert1",     "expert1",     NULL,              NULL,                   "ISF Expert (Bright Room)" },
+	{ "expert2",     "expert2",     NULL,              NULL,                   "ISF Expert (Dark Room)" },
+	{ "isf expert bright", "expert1", NULL,            NULL,                   "ISF Expert (Bright Room)" },
+	{ "isf expert dark",   "expert2", NULL,            NULL,                   "ISF Expert (Dark Room)" },
 };
+
+/* Start one PictureMode alert write for <token>: createAlert whose close fires
+ * the settingsservice set (~15 ms blank-popup flash). The caller tracks the
+ * in-flight write via t->req_pic / t->picmode; fan-out queues advance in the
+ * createAlert-response handler once each close has been sent. */
+static int pic_write_start(struct tv *t, const char *token, char *err, size_t errlen) {
+	const char *luna = "luna://com.webos.settingsservice/setSystemSettings";
+	char params[128];
+	snprintf(params, sizeof params,
+	         "{\"category\":\"picture\",\"settings\":{\"pictureMode\":\"%s\"}}", token);
+	char payload[704];
+	snprintf(payload, sizeof payload,
+	         "{\"message\":\" \","
+	         "\"buttons\":[{\"label\":\"\",\"onClick\":\"%s\",\"params\":%s}],"
+	         "\"onclose\":{\"uri\":\"%s\",\"params\":%s},"
+	         "\"onfail\":{\"uri\":\"%s\",\"params\":%s}}",
+	         luna, params, luna, params, luna, params);
+
+	snprintf(t->picmode, sizeof t->picmode, "%s", token);
+	tv_next_req(t, "pic", t->req_pic);
+	if (ssap_send_request(t->c, t->req_pic, "ssap://system.notifications/createAlert",
+	                      payload) < 0) {
+		t->req_pic[0] = 0;
+		t->picmode[0] = 0;
+		snprintf(err, errlen, "Failed to queue PictureMode.");
+		return -1;
+	}
+	return 0;
+}
 
 /* Execute one command immediately on a TV. Returns 0 on success, -1 with err set on failure. */
 static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errlen) {
@@ -1943,6 +2022,11 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 		}
 		long long now = now_ms();
 		send_wol(t->mac);
+		/* If the socket is still alive, ask the TV's real power state too: a stale
+		 * standby flag (TV actually on) gets corrected by the reply, which flushes
+		 * held commands without waiting for a subscription push that may never
+		 * come. A dead socket makes this a no-op; the reconnect path takes over. */
+		tv_power_query(t);
 		t->last_wol = now;
 		t->waking_until = now + WOL_WAKE_WINDOW_MS;
 		t->backoff = 1000;
@@ -1959,6 +2043,11 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 		}
 		long long now = now_ms();
 		send_wol(t->mac);
+		/* If the socket is still alive, ask the TV's real power state too: a stale
+		 * standby flag (TV actually on) gets corrected by the reply, which flushes
+		 * held commands without waiting for a subscription push that may never
+		 * come. A dead socket makes this a no-op; the reconnect path takes over. */
+		tv_power_query(t);
 		t->last_wol = now;
 		t->waking_until = now + WOL_WAKE_WINDOW_MS;
 		t->backoff = 1000;
@@ -2143,7 +2232,10 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 	 * service may call it, so the set is smuggled through an alert: createAlert
 	 * carries onclose/onfail/onClick handlers pointing at that luna call, and
 	 * closing the alert fires one. The alert is closed the moment its id
-	 * arrives (a single ~15 ms frame, invisible in practice). */
+	 * arrives (a single ~15 ms frame, invisible in practice).
+	 * Fan-out: the B8 stores a picture mode per signal range (SDR/HDR/DV), so
+	 * a mode that exists in several ranges is written to each with its own
+	 * alert cycle, back to back (SDR, HDR, DV). */
 	if (!strncasecmp(cmd, "PictureMode ", 12)) {
 		const char *mode = cmd + 12;
 		while (*mode == ' ') mode++;
@@ -2157,20 +2249,24 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 		memcpy(name, mode, nlen);
 		name[nlen] = 0;
 
-		/* Whitelist: map friendly names to the exact tokens the TV expects.
-		 * (Menu label "Standard" is the token "normal", "APS" is "eco";
-		 * the TV silently ignores tokens outside this list.) */
-		const char *token = NULL;
+		/* Whitelist: map friendly names to the exact tokens the TV expects
+		 * per signal range. (Menu label "Standard" is the token "normal",
+		 * "APS" is "eco"; the TV silently ignores unknown tokens.) */
+		const char *sdr = NULL, *hdr = NULL, *dv = NULL;
+		int found = 0;
 		for (size_t i = 0; i < sizeof PICMODE_ALIASES / sizeof PICMODE_ALIASES[0]; i++) {
 			if (!strcasecmp(name, PICMODE_ALIASES[i].alias)) {
-				token = PICMODE_ALIASES[i].token;
+				sdr = PICMODE_ALIASES[i].sdr;
+				hdr = PICMODE_ALIASES[i].hdr;
+				dv  = PICMODE_ALIASES[i].dv;
+				found = 1;
 				break;
 			}
 		}
-		if (!token) {
+		if (!found) {
 			snprintf(err, errlen,
 			         "Unknown picture mode '%s'. Try one of: Vivid, Standard, APS, "
-			         "Cinema, Sports, Game, HDR Effect, Technicolor, "
+			         "Cinema, Cinema Home, Sports, Game, HDR Effect, Technicolor, "
 			         "ISF Expert Bright, ISF Expert Dark.",
 			         name);
 			return -1;
@@ -2180,28 +2276,57 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 			return -1;
 		}
 
-		const char *luna = "luna://com.webos.settingsservice/setSystemSettings";
-		char params[128];
-		snprintf(params, sizeof params,
-		         "{\"category\":\"picture\",\"settings\":{\"pictureMode\":\"%s\"}}", token);
-		char payload[704];
-		snprintf(payload, sizeof payload,
-		         "{\"message\":\" \","
-		         "\"buttons\":[{\"label\":\"\",\"onClick\":\"%s\",\"params\":%s}],"
-		         "\"onclose\":{\"uri\":\"%s\",\"params\":%s},"
-		         "\"onfail\":{\"uri\":\"%s\",\"params\":%s}}",
-		         luna, params, luna, params, luna, params);
-
-		snprintf(t->picmode, sizeof t->picmode, "%s", token);
-		tv_next_req(t, "pic", t->req_pic);
-		if (ssap_send_request(t->c, t->req_pic, "ssap://system.notifications/createAlert",
-		                      payload) < 0) {
-			snprintf(err, errlen, "Failed to queue PictureMode.");
-			t->req_pic[0] = 0;
-			t->picmode[0] = 0;
+		/* Queue one alert write per range that has a token. */
+		t->pic_n = t->pic_i = 0;
+		if (sdr) { snprintf(t->pic_q[t->pic_n], sizeof t->pic_q[0], "%s", sdr); t->pic_n++; }
+		if (hdr) { snprintf(t->pic_q[t->pic_n], sizeof t->pic_q[0], "%s", hdr); t->pic_n++; }
+		if (dv)  { snprintf(t->pic_q[t->pic_n], sizeof t->pic_q[0], "%s", dv);  t->pic_n++; }
+		if (t->pic_n == 0) {
+			snprintf(err, errlen, "PictureMode '%s' has no tokens to write.", name);
 			return -1;
 		}
-		DBG("TV %s: PictureMode %s queued", t->id, token);
+		if (pic_write_start(t, t->pic_q[0], err, errlen) < 0) return -1;
+		DBG("TV %s: PictureMode %s queued (%d range write(s))", t->id, name, t->pic_n);
+		t->cmds++;
+		return 0;
+	}
+
+	/* PictureModeRaw <token>: write one exact token, no whitelist, no fan-out.
+	 * For tuning per-model picture-mode tokens without rebuilding: the TV
+	 * silently ignores tokens it does not accept. */
+	if (!strncasecmp(cmd, "PictureModeRaw ", 15)) {
+		const char *mode = cmd + 15;
+		while (*mode == ' ') mode++;
+		char name[48];
+		size_t nlen = strlen(mode);
+		while (nlen > 0 && mode[nlen - 1] == ' ') nlen--;
+		if (nlen == 0 || nlen >= sizeof name) {
+			snprintf(err, errlen,
+			         "PictureModeRaw needs a token, e.g. \"PictureModeRaw hdrCinemaBright\".");
+			return -1;
+		}
+		for (size_t i = 0; i < nlen; i++) {
+			char ch = mode[i];
+			if (!(isalnum((unsigned char)ch) || ch == '_')) {
+				snprintf(err, errlen,
+				         "PictureModeRaw tokens are letters, digits and underscores only.");
+				return -1;
+			}
+		}
+		if (t->req_pic[0]) {
+			snprintf(err, errlen, "PictureMode busy: a mode switch is in flight, retry in a moment.");
+			return -1;
+		}
+		memcpy(name, mode, nlen);
+		name[nlen] = 0;
+		t->pic_n = 1;
+		t->pic_i = 0;
+		snprintf(t->pic_q[0], sizeof t->pic_q[0], "%s", name);
+		if (pic_write_start(t, t->pic_q[0], err, errlen) < 0) {
+			t->pic_n = t->pic_i = 0;
+			return -1;
+		}
+		DBG("TV %s: PictureModeRaw %s queued", t->id, name);
 		t->cmds++;
 		return 0;
 	}
@@ -2375,7 +2500,13 @@ static void http_handle(int fd) {
 		j_obj_str(body, bend, "device", dev, sizeof dev);
 		j_obj_str(body, bend, "command", cmd, sizeof cmd);
 		struct tv *t = tv_by_id(dev);
-		if (tv_execute_cmd(t, cmd, err, sizeof err) == 0) {
+		int rc = tv_execute_cmd(t, cmd, err, sizeof err);
+		/* Command trail: one unconditional line per engine->daemon command. This
+		 * is what makes a "remote is dead" report decisive: a silent trail while
+		 * buttons are pressed means the engine never dispatched; trail lines mean
+		 * the daemon saw them, and the result says what happened to each. */
+		logmsg("/cmd %s: %s -> %s", dev, cmd, rc == 0 ? "ok" : err);
+		if (rc == 0) {
 			sb(&s, "{\"ok\":true}");
 		} else {
 			sb(&s, "{\"ok\":false,\"error\":");
@@ -2665,6 +2796,13 @@ int main(int argc, char **argv) {
 				tv_connect(t);
 			}
 			if (t->c && t->c->fd >= 0) {
+				/* Re-sync power state periodically: registration and subscription
+				 * pushes are the only other corrections, and a missed push would
+				 * otherwise wedge the standby flag while the socket stays alive. */
+				if (t->registered && now >= t->next_pwr_q) {
+					t->next_pwr_q = now + PWR_RESYNC_MS;
+					tv_power_query(t);
+				}
 				if (t->c->ws_up && now - t->c->last_ping >= WS_PING_MS) {
 					ws_send_frame(t->c, 0x9, "ping", 4);
 					t->c->last_ping = now;

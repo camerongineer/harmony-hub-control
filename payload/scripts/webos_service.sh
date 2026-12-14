@@ -19,7 +19,7 @@ trap 'rm -f "$PID_FILE"' 0 1 2 15
 
 while [ ! -f /etc/melodious-off ]; do
   if [ -x /data/codex/bin/codex_webos ]; then
-    # Its log lives in RAM and keeps itself under 64 KB.
+    # Its log lives in RAM and keeps itself under 256 KB.
     /data/codex/bin/codex_webos --dir /data/codex/webos --log /var/volatile/codex-webos.log
     [ -f /etc/melodious-off ] && break
     sleep 5
