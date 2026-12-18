@@ -790,16 +790,13 @@ struct cmd {
  * sent again this often (a TV still shutting down can miss one). */
 #define QUIET_MS 7000
 #define WOL_REPEAT_MS 5000
-/* Keep-alive for the session: most TVs ping every 5 s, but some (a Google TV
- * Streamer in standby) never do, and dropping the session on silence then made
- * every quiet stretch a reconnect with keys held until it came back. So the
- * daemon probes a quiet session with its own ping request every KEEP_PROBE_MS;
- * a TV that answers one stays up for good, with kernel TCP keepalive watching
- * the socket underneath. Only a session that never proves itself is dropped,
- * after KEEP_DROP_MS of silence, and a TV that goes quiet while a PowerOn waits
+/* No app-level keep-alive probes: a Google TV Streamer (watched 2026-12-18)
+ * kills the session within the same second it receives a client ping request
+ * (field-3 error, close), and never answers one. A quiet Streamer session
+ * otherwise stays up on its own. Kernel TCP keepalive (conn_open) watches the
+ * socket for a network that went away, and a TV that pings is answered in
+ * tv_on_message (field 8 -> 9). A TV that goes quiet while a PowerOn waits
  * still has its own shorter check (tv_check_wake). */
-#define KEEP_PROBE_MS 10000
-#define KEEP_DROP_MS 120000
 /* TVs that ignore KEYCODE_TV_INPUT_HDMI_1..4 but switch when the port's
  * TV-input passthrough URI is launched, by the vendor they report: fmt gets
  * the HDMI number plus offset. Hisense (checked on a 75U8H): HW<n+1> is HDMI n. */
@@ -854,8 +851,6 @@ struct tv {
 	long long wake_until;           /* give up waiting for "on" (and send the rest) then */
 	unsigned features;
 	long long next_attempt, unreachable_since, last_rediscover, last_wol;
-	long long last_probe;           /* keep-alive: when the last ping probe went out */
-	int probe_answered;             /* keep-alive: the TV answered a probe on this connection */
 	int backoff;
 	unsigned long keys, connects;
 	struct cmd q[QLEN];
@@ -1789,12 +1784,6 @@ static void tv_on_message(void *owner, const unsigned char *d, size_t len) {
 			pb_sub(&out, 9, &sub);
 			conn_queue(t->c, &out);
 			break;
-		case 9: /* remote_ping_response: the TV answered our keep-alive probe */
-			if (!t->probe_answered) {
-				t->probe_answered = 1;
-				logmsg("TV %s: keep-alive probe answered; the session will stay up", t->id);
-			}
-			break;
 		case 40: { /* remote_start */
 			int on = (int)pb_get_uint(f.d, f.len, 1);
 			if (on != t->is_on || !t->state_known) logmsg("TV %s is %s", t->id, on ? "on" : "in standby");
@@ -1832,7 +1821,6 @@ static void tv_connect(struct tv *t) {
 	}
 	t->ready = 0;
 	t->state_known = 0;
-	t->probe_answered = 0;
 	t->vendor[0] = t->model[0] = 0;   /* this connection's remote_configure says */
 	t->next_attempt = now_ms() + t->backoff;
 	if (conn_open(t->c, t->host, REMOTE_PORT, &t->pk) < 0) {
@@ -1844,16 +1832,6 @@ static void tv_connect(struct tv *t) {
 		arp_lookup(t->host, t->mac, sizeof t->mac);
 		if (t->mac[0]) tvs_save();
 	}
-}
-
-/* A ping request of our own (field 8, the TV's own pings use the same one): the
- * TV answers with field 9, which counts as traffic and keeps the session. */
-static void tv_send_ping(struct tv *t) {
-	struct pbuf out = { .n = 0 }, sub = { .n = 0 };
-	pb_uint(&sub, 1, (uint64_t)now_ms() * 1000000);
-	pb_sub(&out, 8, &sub);
-	if (conn_queue(t->c, &out) < 0) DBG("TV %s: keep-alive ping not queued", t->id);
-	else DBG("TV %s: keep-alive ping sent", t->id);
 }
 
 static int is_power(int code) { return code == PSEUDO_POWER_ON || code == PSEUDO_POWER_OFF; }
@@ -2993,23 +2971,15 @@ int main(int argc, char **argv) {
 			if (!open && now >= t->next_attempt) tv_connect(t);
 			open = t->c && t->c->fd >= 0;
 			if (open && t->c->connecting && now - t->c->started > 3000) tv_lost(t, "the TV didn't answer");
-			else if (open && !t->c->connecting) {
-				if (!t->c->tls_up) {
-					if (now - t->c->last_rx > 20000) tv_lost(t, "the TV didn't finish the handshake");
-				} else {
-					/* Keep-alive: a quiet session gets our own ping probe, and
-					 * a TV that answers it stays up for good (kernel keepalive
-					 * watches the socket underneath). Only a session that never
-					 * proves itself is dropped, as a last resort. */
-					long long quiet = now - t->c->last_rx;
-					if (quiet > KEEP_PROBE_MS && now - t->last_probe > KEEP_PROBE_MS) {
-						t->last_probe = now;
-						tv_send_ping(t);
-					}
-					if (!t->probe_answered && quiet > KEEP_DROP_MS)
-						tv_lost(t, "no traffic from the TV for 120 s");
-				}
-			}
+			else if (open && !t->c->connecting && !t->c->tls_up
+				 && now - t->c->last_rx > 20000) tv_lost(t, "the TV didn't finish the handshake");
+			/* A session past its handshake is left alone: no app-level probe or
+			 * silence drop. A Google TV Streamer kills the session the moment a
+			 * client ping request reaches it (watched 2026-12-18: field-3 error,
+			 * close, same second), and never answers one; a quiet session that
+			 * gets no probe stays up. Kernel TCP keepalive (conn_open) still
+			 * finds a network that went away, and a TV that closes reconnects
+			 * through tv_lost. */
 			/* unreachable for a while: look for it on the network, it may have a new address */
 			if (!t->ready && t->bt[0] && t->unreachable_since && now - t->unreachable_since > 60000 &&
 			    now - t->last_rediscover > 300000) {
