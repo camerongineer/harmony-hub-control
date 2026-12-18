@@ -4,6 +4,7 @@ import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { LOGO_SIZE } from "../public/js/views/favorites-model.js";
 
 const SERVER = fileURLToPath(new URL("../server.mjs", import.meta.url));
 const PORT = 19200 + Math.floor(Math.random() * 90);
@@ -25,6 +26,8 @@ function png(width, height, tag = 0) {
   b.write("IHDR", 12, "latin1");
   b.writeUInt32BE(width, 16);
   b.writeUInt32BE(height, 20);
+  b[24] = 8;
+  b[25] = 6; // RGBA, as the hub now requires for exact-size pictures (#462)
   b[39] = tag;
   return `data:image/png;base64,${b.toString("base64")}`;
 }
@@ -80,7 +83,7 @@ describe("simulator favorites", () => {
     const res = await post("/api/favorites", {
       deviceId: TV,
       etag: before.etag,
-      logos: [png(108, 108, 7)],
+      logos: [png(54, 54, 7)],
       positions: [
         { number: "50", name: " News One ", station: news.station, logo: 0 },
         { number: "2", name: "Kids Channel", station: kids.station },
@@ -106,6 +109,19 @@ describe("simulator favorites", () => {
     assert.deepEqual(images.map((i) => [i.name, i.stored, i.deviceId]), [[r.positions[0].logo, true, TV]]);
   });
 
+  it("stores an uploaded logo at 54x54, the size the remote asks for", async () => {
+    const before = await list();
+    const [kids] = before.positions;
+    // The page draws the picture into a LOGO_SIZE square and the hub keeps what it is sent.
+    const res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(LOGO_SIZE, LOGO_SIZE, 9)], positions: [
+      { number: kids.number, name: kids.name, station: kids.station, logo: 0 },
+    ] });
+    assert.equal(res.status, 200);
+    const r = await res.json();
+    const stored = Buffer.from(await (await fetch(`${BASE}/api/remote-images/image?name=${r.positions[0].logo}`)).arrayBuffer());
+    assert.deepEqual([stored.readUInt32BE(16), stored.readUInt32BE(20)], [54, 54]);
+  });
+
   it("saves an action tile with its action, keeps it when unsaid, and removes it on null (#310)", async () => {
     const before = await list();
     assert.equal(before.actionTiles, true, "the hub says it runs action tiles");
@@ -113,7 +129,7 @@ describe("simulator favorites", () => {
     const config = await getJson("/api/activity-config");
     const tv = config.deviceList.DevicesWithFeatures.find((e) => String(e.Device["Id-"]) === TV);
     const command = (tv.Commands ?? tv.Device.Commands)[0].Name;
-    let res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(108, 108, 3)], positions: [
+    let res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(54, 54, 3)], positions: [
       { number: kids.number, name: kids.name, station: kids.station, action: null },
       { number: "900", name: "Garage", logo: 0, action: { deviceId: TV, command } },
     ] });
@@ -216,5 +232,70 @@ describe("simulator favorites", () => {
       body: JSON.stringify({ deviceId: TV, positions: [] }),
     });
     assert.equal(res.status, 403);
+  });
+});
+
+describe("simulator favorites with Logitech-shaped data (#516)", () => {
+  const logitechList = async (id) => {
+    await post("/api/sim/reset", { fixture: "logitech-favorites" });
+    return getJson(`/api/favorites?deviceId=${id}`);
+  };
+
+  it("reads the real list from CD_<ContentProfileKey>, not the stale CD_<deviceId>", async () => {
+    const r = await logitechList("555");
+    assert.equal(r.ok, true);
+    assert.equal(r.exists, true);
+    assert.equal(r.serviceId, "{zzz-remote-service}", "ContentUser's service, not the first by id");
+    assert.deepEqual(r.positions.map((p) => [p.number, p.name, p.station]), [
+      ["12", "Channel 12", "s12"],
+      ["11", "Channel 11", "s11"],
+    ]);
+    assert.equal(r.count, 2, "the stale CD_555's two entries are not the remote's list");
+  });
+
+  it("writes the profile-key resource and both ContentUser keys", async () => {
+    const before = await logitechList("555");
+    const res = await post("/api/favorites", {
+      deviceId: "555",
+      etag: before.etag,
+      positions: [
+        { number: "12", name: "Channel 12", station: "s12" },
+        { number: "13", name: "Channel 13", station: "s11" },
+      ],
+    });
+    assert.equal(res.status, 200);
+    const r = await res.json();
+    assert.deepEqual(r.positions.map((p) => p.station), ["s12", "s11"]);
+    assert.deepEqual(await list("555"), r);
+  });
+
+  it("shows a Roku activity's apps and edits their order without deleting them", async () => {
+    const r = await logitechList("556");
+    assert.equal(r.ok, true);
+    assert.equal(r.serviceId, "RokuApps");
+    assert.deepEqual(r.positions.map((p) => p.name), ["YouTube", "Netflix"]);
+    const saved = await (await post("/api/favorites", {
+      deviceId: "556",
+      etag: r.etag,
+      positions: [{ number: "13", name: "YouTube", station: "RokuApps-13" }],
+    })).json();
+    assert.equal(saved.ok, true);
+    assert.equal(saved.count, 1);
+    assert.deepEqual(saved.positions.map((p) => p.name), ["YouTube"]);
+  });
+});
+
+describe("simulator favorites with a provider lineup", () => {
+  it("lists chosen CS lineup stations with CD overrides and normalized station ids", async () => {
+    await post("/api/sim/reset", { fixture: "provider-lineup-favorites" });
+    const r = await list("555");
+    assert.equal(r.ok, true);
+    assert.equal(r.count, 4);
+    assert.deepEqual(r.positions.map((p) => [p.number, p.name, p.station]), [
+      ["1", "Lineup One", "1001"],
+      ["202", "Override Two", "1002"],
+      ["3", "Lineup Three", "1003"],
+      ["4", "Override Four", "1004"],
+    ]);
   });
 });

@@ -71,7 +71,9 @@ void render_led_json(int fd, const struct request *req) {
  * two readers can take each other's answers. The lock is inherited by
  * codex_hal_ltcp, so it holds until the window closes even if this child dies
  * first. */
+#ifndef RF_PAIR_LOCK
 #define RF_PAIR_LOCK "/var/run/codex-rf-pair.lock"
+#endif
 #define RF_PAIR_DEFAULT_SECONDS 60
 #define RF_PAIR_MIN_SECONDS 10
 #define RF_PAIR_MAX_SECONDS 120
@@ -101,6 +103,47 @@ static int read_rf_info(char *out, size_t outlen) {
     return rc == 0 && json_int(out, "code", -1) == 200 ? 0 : -1;
 }
 
+#ifndef REMOTES_CACHE_FILE
+#define REMOTES_CACHE_FILE "/var/volatile/codex-remotes-cache.txt"
+#endif
+/* The paired-remotes list changes only when a remote is paired or unpaired.
+   A slow hal (a radio restart, the engine's boot-time hal calls queueing
+   ahead of this one) used to make the first /api/remotes read after a boot
+   answer 502 anyway. The last good answer is kept in RAM for this one
+   read-only route and served, marked cached, while hal is unreachable;
+   pairing writes never come from it. */
+#define REMOTES_CACHE_MAX_AGE_S 300
+
+static void remember_rf_info(const char *reply) {
+    char text[4400];
+    int n = snprintf(text, sizeof(text), "%ld\n%s", (long)time(NULL), reply);
+    if (n > 0 && (size_t)n < sizeof(text)) write_file_atomic(REMOTES_CACHE_FILE, text, (size_t)n);
+}
+
+/* 1 with the last good reply in out, when it is at most the max age old. */
+static int cached_rf_info(char *out, size_t outlen) {
+    size_t len = 0;
+    char *text = read_file_alloc(REMOTES_CACHE_FILE, outlen + 64, &len);
+    char *nl;
+    long stamp, age;
+    if (!text) return 0;
+    nl = strchr(text, '\n');
+    if (!nl) {
+        free(text);
+        return 0;
+    }
+    stamp = atol(text);
+    age = (long)time(NULL) - stamp;
+    if (stamp <= 0 || age < 0 || age > REMOTES_CACHE_MAX_AGE_S ||
+        json_int(nl + 1, "code", -1) != 200) {
+        free(text);
+        return 0;
+    }
+    snprintf(out, outlen, "%s", nl + 1);
+    free(text);
+    return 1;
+}
+
 #define RF_SLOTS 6
 
 /* 1 when the multi-remote hal runs: rcS.local bind-mounts it over
@@ -127,7 +170,7 @@ static int rf_slot_used(const char *info, int slot) {
 
 void render_remotes_json(int fd) {
     char reply[4096];
-    int lock, ok;
+    int lock, ok, cached = 0;
     FILE *f;
     lock = rf_pair_lock();
     if (lock == -1) {
@@ -143,10 +186,16 @@ void render_remotes_json(int fd) {
     }
     ok = read_rf_info(reply, sizeof(reply)) == 0;
     close(lock);
+    if (ok) {
+        remember_rf_info(reply);
+    } else if (cached_rf_info(reply, sizeof(reply))) {
+        ok = cached = 1;
+    }
     f = send_json_start(fd, ok ? "200 OK" : "502 Bad Gateway");
     if (!f) return;
     fprintf(f, "{\"ok\":%s,\"pairing\":false,\"multiRemote\":%s,\"slots\":%d",
         ok ? "true" : "false", multi_remote_active() ? "true" : "false", RF_SLOTS);
+    if (cached) fputs(",\"cached\":true", f);
     if (!ok) fputs(",\"error\":\"The hub's radio didn't list its paired remotes.\"", f);
     fputs(",\"reply\":", f);
     json_write_string(f, reply[0] ? reply : "no response");
@@ -686,6 +735,11 @@ void render_remote_unpair_json(int fd, const struct request *req) {
 #define REMOTE_SETTINGS "/data/resources/Settings.json"
 #define MAX_REMOTE_SETTINGS (64 * 1024)
 #define MAX_REMOTE_BACKGROUND (512 * 1024)
+/* An exact-size picture (a background, an activity icon) is stored at most
+ * this large: a screen remote pulls pictures at about 7 KB/s, so 32 KB
+ * transfers in a few seconds, well inside the hub watchdog's 15 s (#463).
+ * Pictures of any size (Logitech's own logos) keep MAX_REMOTE_BACKGROUND. */
+#define MAX_REMOTE_PICTURE (32 * 1024)
 
 /* A picture's base name in the resource store: letters, digits, _ and -. */
 static int remote_image_name_ok(const char *name) {
@@ -808,6 +862,22 @@ int stage_png_text(
     }
     if (want_w && (w != want_w || h != want_h)) {
         snprintf(msg, msg_len, "The %s must be %lux%lu pixels, not %lux%lu.", what, want_w, want_h, w, h);
+        goto out;
+    }
+    /* Exact-size pictures (a background, an activity icon) must be kinds a
+     * screen remote shows (#238, #462): 8-bit RGBA (colour type 6, what a
+     * browser canvas writes) or 8-bit palette (colour type 3, what an Elite
+     * shows). An RGB picture stays blank on an Ultimate, so accepting one
+     * would save a picture that never appears. Pictures of any size
+     * (Logitech's own logos) keep whatever kind Logitech sent. */
+    if (want_w && (n < 26 || bytes[24] != 8 || (bytes[25] != 6 && bytes[25] != 3))) {
+        snprintf(msg, msg_len, "The %s must be an 8-bit RGBA or palette PNG.", what);
+        goto out;
+    }
+    /* An exact-size picture is stored at most MAX_REMOTE_PICTURE: a screen
+     * remote pulls about 7 KB/s, so this stays well inside the watchdog. */
+    if (want_w && (size_t)n > MAX_REMOTE_PICTURE) {
+        snprintf(msg, msg_len, "The %s is larger than 32 KB.", what);
         goto out;
     }
     if (!want_w && (w < 1 || h < 1 || w > MAX_REMOTE_IMAGE_SIDE || h > MAX_REMOTE_IMAGE_SIDE)) {

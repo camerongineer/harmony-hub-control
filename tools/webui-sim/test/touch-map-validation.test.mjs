@@ -83,7 +83,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /5\/5 checks passed/);
+    assert.match(out, /7\/7 checks passed/);
   });
 
   it("builds, rebuilds and removes Touch device screens, and keeps Home Assistant devices' screens", (t) => {
@@ -96,7 +96,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /92\/92 checks passed/);
+    assert.match(out, /94\/94 checks passed/);
   });
 
   it("owns the hub's Bluetooth keyboard devices apart from the Home Assistant ones", (t) => {
@@ -135,7 +135,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /44\/44 checks passed/);
+    assert.match(out, /56\/56 checks passed/);
   });
 });
 
@@ -150,7 +150,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /78\/78 checks passed/);
+    assert.match(out, /81\/81 checks passed/);
   });
 
   it("unblocks Ultimate first sync (#219) and logs provisioning without changing stock replies or setup (#278)", (t) => {
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /61\/61 checks passed/);
+    assert.match(out, /100\/100 checks passed/);
   });
 });
 

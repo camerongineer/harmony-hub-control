@@ -86,6 +86,7 @@ export function createActivitiesHomeView(section) {
           <a class="icon-btn" href="#touch/${encodeURIComponent(id)}" aria-label="On-screen buttons for ${escapeHtml(name)}" title="On-screen buttons">${icon("tune_outlined")}</a>
           ${channelDeviceId(a) ? `<a class="icon-btn" href="#favorites/${encodeURIComponent(id)}" aria-label="Favorite channels for ${escapeHtml(name)}" title="Favorite channels">${icon("star_outlined")}</a>` : ""}
           <a class="icon-btn" href="#wizard/${encodeURIComponent(id)}" aria-label="Edit ${escapeHtml(name)}" title="Edit">${icon("edit_outlined")}</a>
+          <button type="button" class="icon-btn" data-menu-for="${escapeHtml(id)}" aria-haspopup="menu" aria-expanded="false" aria-label="More options for ${escapeHtml(name)}"${busy ? " disabled" : ""}>${icon("more_vert")}</button>
         </div>
         <div class="run-card-actions">
           <a class="btn btn-filled" href="#remote">${icon("settings_remote", { size: 20 })}Open remote</a>
@@ -268,6 +269,7 @@ export function createActivitiesHomeView(section) {
     const id = anchor.dataset.menuFor;
     const name = hub.activityName(hub.activityById(id));
     const path = encodeURIComponent(id);
+    const running = id === hub.state.currentId;
     openMenu({
       anchor,
       label: `Options for ${name}`,
@@ -282,7 +284,7 @@ export function createActivitiesHomeView(section) {
         { id: "editor", label: "Advanced editor", icon: "build_outlined" },
         { id: "up", label: "Move up", icon: "keyboard_arrow_up", disabled: !neighbour(id, -1) },
         { id: "down", label: "Move down", icon: "keyboard_arrow_down", disabled: !neighbour(id, 1) },
-        { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
+        { id: "delete", label: running ? "Delete (stop it first)" : "Delete", icon: "delete_outlined", destructive: true, disabled: running },
       ],
       onSelect: (choice) => {
         if (choice === "edit") location.hash = `#wizard/${path}`;
@@ -291,7 +293,7 @@ export function createActivitiesHomeView(section) {
         else if (choice === "favorites") location.hash = `#favorites/${path}`;
         else if (choice === "try") location.hash = `#remote/${path}`;
         else if (choice === "restrictions") editRestrictions(id, name);
-        else if (choice === "editor") location.hash = "#editor";
+        else if (choice === "editor") location.hash = `#editor/${path}`;
         else if (choice === "up") move(id, -1);
         else if (choice === "down") move(id, 1);
         else if (choice === "delete") remove(id);

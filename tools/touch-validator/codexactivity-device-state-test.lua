@@ -144,12 +144,14 @@ end
 -- /data and /var/volatile live in memory; everything else is the real disk.
 local fs = {
   files = {},       -- path -> text
+  reads = {},       -- path -> number of read opens
   writes = 0,       -- every successful publish (the rename onto the file)
   failWrite = false, -- the next write fails part way: an interrupted write
 }
 
 local function fsReset()
   fs.files = {}
+  fs.reads = {}
   fs.writes = 0
   fs.failWrite = false
 end
@@ -170,6 +172,7 @@ io.open = function(path, mode)
   if not fake then return realOpen(path, mode) end
   mode = mode or "r"
   if mode:find("r", 1, true) then
+    fs.reads[fake] = (fs.reads[fake] or 0) + 1
     local text = fs.files[fake]
     if text == nil then return nil, "no such file" end
     return {
@@ -904,6 +907,66 @@ do
   local list = {}
   device:getStateCommands("Input", "HDMI 2", list)
   check("status: the reported belief is the one the engine then uses", #list == 0, tostring(#list))
+end
+
+-- == Status before any config load hands over the devices ===================
+-- The usual boot order: the engine loads its devices before this plugin
+-- starts, so neither capture (the reader's device table, the account) has
+-- fired yet. Status must still answer from the file (#307): the saved
+-- entries are what the next activity start will restore.
+do
+  local h = openHarness({ stateFile = '{"111":{"Input":"HDMI 2"},"222":{"Input":"HDMI 1"}}' })
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local response = processRequest(encodeJson({ id = "s0", op = "Status" }))
+  check("boot order: status answers from the file before any device table is handed over",
+    type(response.trackedInputs) == "table" and response.trackedInputs["111"] == "HDMI 2" and
+    response.trackedInputs["222"] == "HDMI 1", encodeJson(response.trackedInputs))
+  local tracked = processRequest(encodeJson({ id = "s1", op = "TrackedState" }))
+  check("boot order: the TrackedState op answers the same map on its own",
+    tracked.ok == true and type(tracked.trackedInputs) == "table" and
+    tracked.trackedInputs["111"] == "HDMI 2", encodeJson(tracked.trackedInputs))
+  check("boot order: reading writes nothing", fs.writes == 0, tostring(fs.writes))
+end
+
+-- == SetTrackedState before any config load ==================================
+-- With no live device object to validate against, the correction is saved
+-- to the file (nothing sent) and put on the device before its first state
+-- command, like every other saved input.
+do
+  local h = openHarness({})
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local device = tvDevice(h.deviceClass, "111")
+  local response = processRequest(encodeJson({
+    id = "r0", op = "SetTrackedState", deviceId = "111", state = "Input", value = "HDMI 3",
+  }))
+  check("boot order set: it answers ok and says nothing was sent",
+    response.ok == true and response.sent == false and response.value == "HDMI 3",
+    encodeJson(response))
+  check("boot order set: the snapshot is saved",
+    fs.writes == 1 and (storedState() or {})["111"] ~= nil and
+    (storedState() or {})["111"].Input == "HDMI 3", encodeJson(storedState()))
+  check("boot order set: no command was sent", #h.sent == 0, tostring(#h.sent))
+  local list = {}
+  device:getStateCommands("Input", "HDMI 3", list)
+  check("boot order set: the next activity start walks from the corrected input",
+    #list == 0 and device.states.Input.currentRelativeState == 4, tostring(#list))
+end
+
+-- == The device-state file is read once, not once per Status answer ========
+-- Status and TrackedState can be asked for on every poll; the file is read
+-- the first time and the cached copy answers after that (load() is guarded
+-- by ts.loaded, and writes update the cache in persist()).
+do
+  local h = openHarness({ stateFile = '{"111":{"Input":"HDMI 2"}}' })
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local first = processRequest(encodeJson({ id = "s1", op = "Status" }))
+  processRequest(encodeJson({ id = "s2", op = "TrackedState" }))
+  processRequest(encodeJson({ id = "s3", op = "Status" }))
+  check("read once: the first answer comes from the file",
+    type(first.trackedInputs) == "table" and first.trackedInputs["111"] == "HDMI 2",
+    encodeJson(first.trackedInputs))
+  check("read once: three answers read device-state.json once in all",
+    fs.reads[STATE_FILE] == 1, tostring(fs.reads[STATE_FILE]))
 end
 
 -- == The hooks install once =================================================

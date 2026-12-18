@@ -190,11 +190,6 @@ export function createWizardView(section) {
     }
   }
 
-  function roleDevices() {
-    const byId = devicesById();
-    return deviceOrder(draft.roles, !editId).map((id) => byId.get(id)).filter(Boolean);
-  }
-
   function sortedJobs() {
     return draft.roles
       .map((role, index) => ({ role, index }))
@@ -527,7 +522,7 @@ export function createWizardView(section) {
     const title = target === "enter" ? "When this activity starts" : "When this activity ends";
     const hint = target === "enter"
       ? "Sent after everything is on and on the right input."
-      : "Sent before devices turn off.";
+      : "Sent before devices turn off, and also when you switch to another activity.";
     const steps = stepsOf(target);
     const head = `${sectionLabel(title)}<p class="wiz-hint">${escapeHtml(hint)}</p>`;
     if (!Array.isArray(steps)) {
@@ -569,6 +564,7 @@ export function createWizardView(section) {
   function startEndMarkup(byId) {
     return `${stepsSectionMarkup("enter", byId)}
       ${stepsSectionMarkup("leave", byId)}
+      <p class="wiz-hint">A step can use any device on the hub. A device used only in a step isn't turned on or off by this activity.</p>
       <p class="wiz-hint">Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.</p>`;
   }
 
@@ -890,11 +886,15 @@ export function createWizardView(section) {
     });
   }
 
-  /* Add a command to the start or end steps: the activity's own devices,
-     power and input commands left out because the hub already sends those. */
+  /* Add a command to the start or end steps: any device on the hub, the
+     activity's own first (#584: the engine looks a step's device up in the
+     hub's whole device list and never powers it). Power and input commands
+     are left out because the hub already sends those. */
   function openStepPicker(target) {
     closeSheet();
-    const devices = roleDevices();
+    const roleIds = draft.roles.map((r) => String(r.deviceId));
+    const devices = sortPickerDevices(hub.devices(), roleIds);
+    const others = devices.findIndex((d) => !roleIds.includes(String(d.id)));
     let deviceId = devices[0]?.id ?? "";
     let query = "";
     trackSheet({
@@ -918,8 +918,8 @@ export function createWizardView(section) {
         const scroller = $("[data-pick-scroll-area]");
 
         function drawChips() {
-          $("[data-step-pick-chips]").innerHTML = devices.map((d) =>
-            `<button type="button" class="chip" data-step-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
+          $("[data-step-pick-chips]").innerHTML = devices.map((d, i) =>
+            `${i === others && i > 0 ? `<span class="pick-chips-label">Other devices</span>` : ""}<button type="button" class="chip" data-step-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
         }
         function drawList() {
           const q = query.trim();
@@ -973,7 +973,9 @@ export function createWizardView(section) {
 
   /* One key: Press and Hold tabs, any device (members first, HA grouped),
      then that device's commands. Toggles default to one-shot self-long (P11).
-     Picking a command sets it and closes the sheet. */
+     Picking a command sets it and closes the sheet, except on a key's first
+     press: the Hold tab and the press-type chips only exist once the key has a
+     press, so closing there made Hold impossible on the first try (#384). */
   function openKeySheet(key) {
     closeSheet();
     const roleIds = draft.roles.map((r) => String(r.deviceId));
@@ -1004,6 +1006,7 @@ export function createWizardView(section) {
         content.innerHTML = `<div class="pick-head">
             <h2 class="sheet-title" tabindex="-1" autofocus>“${escapeHtml(label)}” button</h2>
             <span data-pick-clear></span>
+            <button type="button" class="btn btn-filled btn-sm" data-pick="done">Done</button>
           </div>
           <div class="pick-scroll" data-pick-scroll-area>
             <div class="pick-meta">
@@ -1136,6 +1139,18 @@ export function createWizardView(section) {
           const modeBtn = event.target.closest("[data-pick-modebtn]");
           if (modeBtn) {
             const mode = modeBtn.dataset.pickModebtn;
+            if (mode === "custom") {
+              // "Hold is different" needs a hold action: stay open on the Hold
+              // tab instead of closing with nothing to hold (#384).
+              setPressMode(key, mode);
+              changed();
+              tab = "hold";
+              deviceId = startDevice();
+              drawTop();
+              drawList();
+              showCurrent();
+              return;
+            }
             finish(() => setPressMode(key, mode));
             return;
           }
@@ -1164,7 +1179,17 @@ export function createWizardView(section) {
           const seqRow = event.target.closest("[data-pick-sequence]");
           if (seqRow) {
             const seq = sequences.find((s) => String(s.sequenceId) === seqRow.dataset.pickSequence);
-            if (seq) finish(() => (tab === "hold" ? setHoldSequence(key, seq) : setPressSequence(key, seq)));
+            if (seq) {
+              if (!mapping() && tab === "press") {
+                setPressSequence(key, seq);
+                changed();
+                drawTop();
+                drawList();
+                showCurrent();
+                return;
+              }
+              finish(() => (tab === "hold" ? setHoldSequence(key, seq) : setPressSequence(key, seq)));
+            }
             return;
           }
           const row = event.target.closest("[data-pick-command]");
@@ -1172,7 +1197,19 @@ export function createWizardView(section) {
             const targetId = row.dataset.pickChip ?? deviceId;
             const device = devices.find((d) => d.id === targetId);
             const command = device?.commands[Number(row.dataset.pickCommand)];
-            if (command) finish(() => (tab === "hold" ? setHold(key, device, command) : setPress(key, device, command)));
+            if (command) {
+              if (!mapping() && tab === "press") {
+                // First press on this key: keep the sheet open so the press
+                // type and the Hold action can be chosen now (#384).
+                setPress(key, device, command);
+                changed();
+                drawTop();
+                drawList();
+                showCurrent();
+                return;
+              }
+              finish(() => (tab === "hold" ? setHold(key, device, command) : setPress(key, device, command)));
+            }
             return;
           }
           if (event.target.closest("[data-pick-none]")) {
@@ -1180,7 +1217,9 @@ export function createWizardView(section) {
             return;
           }
           const act = event.target.closest("[data-pick]")?.dataset.pick;
-          if (act === "clear") {
+          if (act === "done") {
+            close();
+          } else if (act === "clear") {
             finish(() => {
               delete draft.buttons[key];
               cleared.add(key);

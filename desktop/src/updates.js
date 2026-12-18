@@ -12,8 +12,9 @@ const http = require("node:http");
 const path = require("node:path");
 
 const REPO = "schlambos/harmony-hub-control";
-const RELEASES_URL = `https://api.github.com/repos/${REPO}/releases?per_page=20`;
-const RELEASE_PAGE_PREFIX = `https://github.com/${REPO}/releases/`;
+const REPO_ID = 1313194597;
+const REPO_NAMES = [REPO, "schlambos/Melodious"];
+const RELEASES_URL = `https://api.github.com/repositories/${REPO_ID}/releases?per_page=20`;
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATES_FILE = "updates.json";
 // Release downloads leave api.github.com for GitHub's own download hosts.
@@ -25,8 +26,16 @@ const GITHUB_HOSTS = new Set([
 ]);
 
 function parseVersion(value) {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$/.exec(String(value ?? "").trim());
-  return m ? { numbers: m.slice(1, 4).map(Number), rc: m[4] ? Number(m[4]) : null } : null;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*)(?:\.(\d+))?)?$/.exec(String(value ?? "").trim());
+  return m
+    ? {
+        numbers: m.slice(1, 4).map(Number),
+        rc: m[4] ? Number(m[4]) : null,
+        // A candidate's fix release: 2.6.0-rc2.1 comes after 2.6.0-rc2 and
+        // before 2.6.0-rc3. No suffix means .0.
+        rcFix: m[5] ? Number(m[5]) : 0,
+      }
+    : null;
 }
 
 function compareVersions(a, b) {
@@ -36,12 +45,12 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) {
     if (x.numbers[i] !== y.numbers[i]) return x.numbers[i] - y.numbers[i];
   }
-  if (x.rc === y.rc) return 0;
+  if (x.rc === y.rc) return x.rc === null ? 0 : x.rcFix - y.rcFix;
   return (x.rc ?? Infinity) - (y.rc ?? Infinity);
 }
 
 /** True only for HTTPS URLs on GitHub's hosts; github.com and the API must
-    also be inside this repository. */
+    also be inside this repository, by either name or by repository id. */
 function isGitHubUrl(rawUrl) {
   let u;
   try {
@@ -51,9 +60,27 @@ function isGitHubUrl(rawUrl) {
   }
   if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
   if (!GITHUB_HOSTS.has(u.hostname)) return false;
-  if (u.hostname === "github.com") return u.pathname.startsWith(`/${REPO}/`);
-  if (u.hostname === "api.github.com") return u.pathname.startsWith(`/repos/${REPO}/`);
+  const pathname = u.pathname.toLowerCase();
+  if (u.hostname === "github.com") {
+    return REPO_NAMES.some((name) => pathname.startsWith(`/${name.toLowerCase()}/`));
+  }
+  if (u.hostname === "api.github.com") {
+    return pathname.startsWith(`/repositories/${REPO_ID}/`)
+      || REPO_NAMES.some((name) => pathname.startsWith(`/repos/${name.toLowerCase()}/`));
+  }
   return true;
+}
+
+function isReleasePageUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl ?? ""));
+  } catch {
+    return false;
+  }
+  if (!isGitHubUrl(rawUrl) || u.hostname !== "github.com") return false;
+  const pathname = u.pathname.toLowerCase();
+  return REPO_NAMES.some((name) => pathname.startsWith(`/${name.toLowerCase()}/releases/`));
 }
 
 /**
@@ -79,7 +106,7 @@ function latestRelease(releases, { prefixes, assetFor, allowUrl, releaseCandidat
     }
     if (!assets[assetFor(version)]) continue;
     const url = String(rel.html_url ?? "");
-    if (!url.startsWith(RELEASE_PAGE_PREFIX) || !isGitHubUrl(url)) continue;
+    if (!isReleasePageUrl(url)) continue;
     if (best && compareVersions(version, best.version) <= 0) continue;
     best = { version, tag, url, publishedAt: String(rel.published_at ?? ""), assets, prerelease };
   }
@@ -118,6 +145,28 @@ function latestHubRelease(releases, allowUrl = isGitHubUrl, releaseCandidates = 
     assetFor: (v) => `melodious-hub-${v}.zip`,
     allowUrl,
     releaseCandidates,
+  });
+}
+
+/**
+ * The hub release carrying exactly `version` — the release this app itself
+ * shipped in — or null. A first-time setup must install the hub software
+ * that matches the app doing the setup, never an older stable.
+ */
+function hubReleaseForVersion(releases, version, allowUrl = isGitHubUrl) {
+  const wanted = String(version ?? "").trim();
+  if (!parseVersion(wanted)) return null;
+  const sameVersion = (Array.isArray(releases) ? releases : []).filter((rel) => {
+    const tag = String(rel?.tag_name ?? "");
+    if (!tag.startsWith("v")) return false;
+    const v = tag.slice(1);
+    return parseVersion(v) !== null && compareVersions(v, wanted) === 0;
+  });
+  return latestRelease(sameVersion, {
+    prefixes: ["v"],
+    assetFor: (v) => `melodious-hub-${v}.zip`,
+    allowUrl,
+    releaseCandidates: true,
   });
 }
 
@@ -330,6 +379,7 @@ module.exports = {
   createUpdateChecker,
   createUpdateStore,
   fetchHubVersion,
+  hubReleaseForVersion,
   hubUpdateNote,
   isGitHubUrl,
   latestAppRelease,

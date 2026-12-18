@@ -14,6 +14,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,8 +26,9 @@ import java.util.concurrent.TimeUnit
  */
 object GitHubReleases {
     const val REPO = "schlambos/harmony-hub-control"
-    const val RELEASES_URL = "https://api.github.com/repos/$REPO/releases?per_page=20"
-    private const val RELEASE_PAGE_PREFIX = "https://github.com/$REPO/releases/"
+    const val REPO_ID = 1313194597
+    const val RELEASES_URL = "https://api.github.com/repositories/$REPO_ID/releases?per_page=20"
+    private val REPO_NAMES = listOf(REPO, "schlambos/Melodious")
     const val CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
 
     /** Release downloads leave api.github.com for GitHub's own download hosts. */
@@ -39,17 +41,26 @@ object GitHubReleases {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    /** True only for HTTPS URLs on GitHub's hosts; github.com and the API must also be in this repo. */
+    /** True only for HTTPS URLs on GitHub's hosts; github.com and the API must also be in this repo, by either name or by repository id. */
     fun isGitHubUrl(raw: String?): Boolean {
         val url = raw?.toHttpUrlOrNull() ?: return false
         if (url.scheme != "https" || url.username.isNotEmpty() || url.password.isNotEmpty() || url.port != 443) return false
         if (url.host !in GITHUB_HOSTS) return false
-        val path = url.encodedPath
+        val path = url.encodedPath.lowercase(Locale.ROOT)
         return when (url.host) {
-            "github.com" -> path.startsWith("/$REPO/")
-            "api.github.com" -> path.startsWith("/repos/$REPO/")
+            "github.com" -> REPO_NAMES.any { path.startsWith("/${it.lowercase(Locale.ROOT)}/") }
+            "api.github.com" ->
+                path.startsWith("/repositories/$REPO_ID/") ||
+                    REPO_NAMES.any { path.startsWith("/repos/${it.lowercase(Locale.ROOT)}/") }
             else -> true
         }
+    }
+
+    private fun isReleasePageUrl(raw: String?): Boolean {
+        val url = raw?.toHttpUrlOrNull() ?: return false
+        if (url.host != "github.com" || !isGitHubUrl(raw)) return false
+        val path = url.encodedPath.lowercase(Locale.ROOT)
+        return REPO_NAMES.any { path.startsWith("/${it.lowercase(Locale.ROOT)}/releases/") }
     }
 
     fun parse(body: String): JsonArray? = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull()
@@ -83,7 +94,7 @@ object GitHubReleases {
             }.toMap()
             if (wanted !in assets) continue
             val url = rel.str("html_url") ?: continue
-            if (!url.startsWith(RELEASE_PAGE_PREFIX) || !isGitHubUrl(url)) continue
+            if (!isReleasePageUrl(url)) continue
             val current = best?.let { ReleaseVersion.parse(it.version) }
             if (current != null && parsed <= current) continue
             best = LatestRelease(version, tag, url, rel.str("published_at").orEmpty(), assets, prerelease)
@@ -107,8 +118,9 @@ object GitHubReleases {
     fun hubNote(hub: HubSoftware?, latestHub: LatestRelease?): String {
         if (hub == null || latestHub == null) return ""
         val latest = ReleaseVersion.parse(latestHub.version) ?: return ""
-        val update = "Hub ${latestHub.versionLabel} is out. Use Update hub… in the Melodious desktop app, " +
-            "or run the installer from the release page if you can't use the desktop app."
+        val update = "Hub ${latestHub.versionLabel} is out. Use Update hub… in the Melodious desktop app's " +
+            "Settings window (Melodious menu → Settings… on a Mac, File menu → Settings… on Windows and Linux; " +
+            "the Updates section there), or run the installer from the release page if you can't use the desktop app."
         return when (hub) {
             HubSoftware.Legacy ->
                 "Your hub runs Melodious 1.2 or older. $update"
@@ -125,20 +137,34 @@ object GitHubReleases {
     private fun JsonObject.bool(key: String): Boolean = this[key]?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() } ?: false
 }
 
-data class ReleaseVersion(val major: Int, val minor: Int, val patch: Int, val rc: Int? = null) : Comparable<ReleaseVersion> {
+data class ReleaseVersion(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+    val rc: Int? = null,
+    /** Fix release of a candidate: 2.6.0-rc2.1 is rc 2, fix 1. No suffix means 0. */
+    val rcFix: Int = 0,
+) : Comparable<ReleaseVersion> {
     override fun compareTo(other: ReleaseVersion): Int =
         compareValuesBy(this, other, ReleaseVersion::major, ReleaseVersion::minor, ReleaseVersion::patch,
-            { it.rc == null }, ReleaseVersion::rc)
+            { it.rc == null }, ReleaseVersion::rc, ReleaseVersion::rcFix)
 
-    override fun toString() = "$major.$minor.$patch" + (rc?.let { "-rc$it" } ?: "")
+    override fun toString() = "$major.$minor.$patch" +
+        (rc?.let { "-rc$it" + if (rcFix > 0) ".$rcFix" else "" } ?: "")
 
     companion object {
-        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$""")
+        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*)(?:\.(\d+))?)?$""")
         fun parse(value: String?): ReleaseVersion? {
             val m = PATTERN.matchEntire(value?.trim().orEmpty()) ?: return null
             return runCatching {
-                val (major, minor, patch, rc) = m.destructured
-                ReleaseVersion(major.toInt(), minor.toInt(), patch.toInt(), rc.takeIf { it.isNotEmpty() }?.toInt())
+                val (major, minor, patch, rc, rcFix) = m.destructured
+                ReleaseVersion(
+                    major.toInt(),
+                    minor.toInt(),
+                    patch.toInt(),
+                    rc.takeIf { it.isNotEmpty() }?.toInt(),
+                    rcFix.takeIf { it.isNotEmpty() }?.toInt() ?: 0,
+                )
             }.getOrNull()
         }
     }

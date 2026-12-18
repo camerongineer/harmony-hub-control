@@ -149,23 +149,39 @@ void render_device_state_json(int fd, const struct request *req) {
     }
 }
 
+/* The tracked-state answer: one entry per device the hub tracks, each a
+   short id and an input name. Sized for the writer's file plus every live
+   device reported as null, never a stack buffer. */
+#define MAX_TRACKED_STATE_REPLY 131072
+
 /* GET /api/device-state: {"ok":true,"localOnly":true,"trackedInputs":{...}}
-   with one entry per device the hub tracks, its input or null. Only that
-   member of the writer's Status answer is passed on, so a hub whose other
-   status fields are unhappy still answers the question. */
+   with one entry per device the hub tracks, its input or null. The writer
+   answers a dedicated TrackedState op holding only that member, so this
+   route never depends on a larger Status reply fitting a fixed buffer
+   (#307). */
 void render_device_state_get_json(int fd) {
-    char request_id[96], msg[768], reply[16384];
+    char request_id[96], msg[768];
     char request[160];
+    char *reply = NULL;
     const char *member = NULL, *end = NULL;
     int written, rc;
     FILE *f;
-    snprintf(request_id, sizeof(request_id), "%ld-%ld-status",
+    reply = (char *)malloc(MAX_TRACKED_STATE_REPLY + 1);
+    if (!reply) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"localOnly\":true,\"error\":\"not enough memory for the tracked device state\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-tracked-state",
         (long)getpid(), (long)time(NULL));
-    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"Status\"}", request_id);
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"TrackedState\"}", request_id);
     reply[0] = 0;
     msg[0] = 0;
-    rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, sizeof(reply), msg, sizeof(msg));
+    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+        reply, MAX_TRACKED_STATE_REPLY + 1, MAX_TRACKED_STATE_REPLY, msg, sizeof(msg));
     if (reply[0] == '{') {
         member = json_top_member(reply, "trackedInputs");
         if (member && *member == '{') end = find_matching_json(member, '{', '}');
@@ -178,16 +194,19 @@ void render_device_state_get_json(int fd) {
             fputs("}\n", f);
             fclose(f);
         }
+        free(reply);
         return;
     }
     if (rc == 0 || reply[0] == '{') {
-        /* The writer answered, but not with tracked inputs (an older hub).
-           Say so with an empty map: no device is corrected by this hub. */
+        /* The writer answered, but not with tracked inputs (an older hub
+           that does not know the TrackedState op). Say so with an empty
+           map: no device is corrected by this hub. */
         f = send_json_start(fd, "200 OK");
         if (f) {
             fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":{}}\n", f);
             fclose(f);
         }
+        free(reply);
         return;
     }
     f = send_json_start(fd, "503 Service Unavailable");
@@ -197,6 +216,7 @@ void render_device_state_get_json(int fd) {
         fputs("}\n", f);
         fclose(f);
     }
+    free(reply);
 }
 
 /* Row edits for a device's screen (POST /api/device-screen "rows", #310): a
@@ -404,54 +424,69 @@ void render_device_screen_json(int fd, const struct request *req) {
     }
 }
 
+static int act_stream_file_to_fp(FILE *out, const char *path) {
+    char buf[4096];
+    FILE *in;
+    size_t n;
+    int err = 0;
+    if (!out || !path) return -1;
+    in = fopen(path, "rb");
+    if (!in) return -1;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            err = 1;
+            break;
+        }
+    }
+    if (ferror(in) || ferror(out)) err = 1;
+    fclose(in);
+    return err ? -1 : 0;
+}
+
 void render_activity_config_json(int fd) {
-    char *activities, *maps, *functions, *devices, *ha_states = NULL;
+    char *ha_states = NULL;
     size_t activities_len = 0, maps_len = 0;
     size_t functions_len = 0, devices_len = 0, ha_states_len = 0;
+    unsigned int act_hash = 0, map_hash = 0, fn_hash = 0, dev_hash = 0;
     long ha_version = 0;
     int ha_stale = 1;
     char revision[40];
     FILE *f;
-    activities = read_file_alloc(ACTIVITY_LIST, MAX_RESOURCE_FILE, &activities_len);
-    maps = read_file_alloc(MAP_LIST, MAX_RESOURCE_FILE, &maps_len);
-    functions = read_file_alloc(FUNCTION_LIST, MAX_RESOURCE_FILE, &functions_len);
-    devices = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &devices_len);
-    if (!activities || !maps || !functions || !devices) {
-        free(activities); free(maps); free(functions); free(devices);
+    if (resource_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &act_hash, &activities_len) != 0 ||
+        resource_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &map_hash, &maps_len) != 0 ||
+        resource_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &fn_hash, &functions_len) != 0 ||
+        resource_hash_file(DEVICE_LIST, MAX_RESOURCE_FILE, &dev_hash, &devices_len) != 0) {
         f = send_json_start(fd, "503 Service Unavailable");
         if (!f) return;
         fputs("{\"ok\":false,\"error\":\"ActivityList, MapList, FunctionList, or DeviceList is unavailable\"}\n", f);
         fclose(f);
         return;
     }
-    activity_revision(
-        activities, activities_len,
-        maps, maps_len,
-        functions, functions_len,
-        revision, sizeof(revision));
+    (void)activities_len; (void)maps_len; (void)functions_len; (void)devices_len; (void)dev_hash;
+    snprintf(revision, sizeof(revision), "%08x-%08x-%08x", act_hash, map_hash, fn_hash);
     read_ha_state_snapshot(&ha_version, &ha_stale, &ha_states, &ha_states_len);
     f = send_json_start(fd, "200 OK");
     if (!f) {
-        free(activities); free(maps); free(functions); free(devices); free(ha_states);
+        free(ha_states);
         return;
     }
     fputs("{\"ok\":true,\"revision\":", f);
     json_write_string(f, revision);
     fputs(",\"activityList\":", f);
-    fwrite(activities, 1, activities_len, f);
+    (void)act_stream_file_to_fp(f, ACTIVITY_LIST);
     fputs(",\"mapList\":", f);
-    fwrite(maps, 1, maps_len, f);
+    (void)act_stream_file_to_fp(f, MAP_LIST);
     fputs(",\"functionList\":", f);
-    fwrite(functions, 1, functions_len, f);
+    (void)act_stream_file_to_fp(f, FUNCTION_LIST);
     fputs(",\"deviceList\":", f);
-    fwrite(devices, 1, devices_len, f);
+    (void)act_stream_file_to_fp(f, DEVICE_LIST);
     fprintf(f, ",\"haStateVersion\":%ld,\"haState\":{\"version\":%ld,\"stale\":%s,\"states\":",
         ha_version, ha_version, ha_stale ? "true" : "false");
     if (ha_states && ha_states_len) fwrite(ha_states, 1, ha_states_len, f);
     else fputs("[]", f);
     fputs("}}\n", f);
     fclose(f);
-    free(activities); free(maps); free(functions); free(devices); free(ha_states);
+    free(ha_states);
 }
 
 void render_activity_state_json(int fd) {
@@ -522,43 +557,49 @@ void render_activity_run_json(int fd, const struct request *req) {
 }
 
 void render_activity_sync_json(int fd) {
-    char *activities = NULL, *maps = NULL, *functions = NULL;
-    size_t activities_len = 0, maps_len = 0, functions_len = 0;
-    char reply[32768], msg[768];
-    int rc;
+    struct semantic_json_hash h;
+    char reply[OFFLINE_WRITER_REPLY_MAX], msg[768], request_id[96];
+    int rc = -1, lock_fd = -1, writer_down, retry_after = 0;
     FILE *f;
     msg[0] = 0;
-    activities = read_file_alloc(ACTIVITY_LIST, MAX_RESOURCE_FILE, &activities_len);
-    maps = read_file_alloc(MAP_LIST, MAX_RESOURCE_FILE, &maps_len);
-    functions = read_file_alloc(FUNCTION_LIST, MAX_RESOURCE_FILE, &functions_len);
-    if (!activities || !maps || !functions ||
-        validate_resource_json(activities, activities_len,
-            "Activities", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(maps, maps_len,
-            "ButtonMaps", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(functions, functions_len,
-            "FunctionMaps", msg, sizeof(msg)) != 0) {
+    reply[0] = 0;
+    request_id[0] = 0;
+    writer_down = offline_writer_unavailable(msg, sizeof(msg), &retry_after);
+    if (writer_down) {
+        send_writer_unavailable(fd, writer_down, msg, retry_after);
+        return;
+    }
+    lock_fd = offline_writer_lock();
+    if (lock_fd < 0) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"localOnly\":true,\"error\":\"another change is still being saved on the hub; try again\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    if (semantic_json_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &h) != 0 ||
+        semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &h) != 0 ||
+        semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &h) != 0) {
+        close(lock_fd);
         f = send_json_start(fd, "503 Service Unavailable");
         if (f) {
             fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
-            json_write_string(f, msg[0] ? msg :
-                "ActivityList, MapList, or FunctionList is unavailable.");
+            json_write_string(f, "ActivityList, MapList, or FunctionList is unavailable.");
             fputs("}\n", f);
             fclose(f);
         }
-        free(activities);
-        free(maps);
-        free(functions);
         return;
     }
-    reply[0] = 0;
-    msg[0] = 0;
-    rc = offline_activity_commit(
-        activities, activities_len,
-        maps, maps_len,
-        functions, functions_len,
-        0, 0, 0,
-        reply, sizeof(reply), msg, sizeof(msg));
+    if (offline_activity_stage_and_submit(
+            NULL, 0, NULL, 0, NULL, 0,
+            NULL, NULL, 0, 0, 0,
+            request_id, sizeof(request_id), msg, sizeof(msg)) == 0) {
+        rc = offline_writer_wait_locked(request_id, reply, sizeof(reply),
+            OFFLINE_WRITER_REPLY_MAX, msg, sizeof(msg), OFFLINE_WRITER_ANSWER_WAIT_MS);
+        offline_activity_stage_cleanup();
+    }
+    close(lock_fd);
     f = send_json_start(fd, rc == 0 ? "200 OK" : "503 Service Unavailable");
     if (f) {
         fprintf(f,
@@ -579,46 +620,93 @@ void render_activity_sync_json(int fd) {
         fputs("}\n", f);
         fclose(f);
     }
-    free(activities);
-    free(maps);
-    free(functions);
 }
 
-void render_activity_save_json(int fd, const struct request *req) {
-    char *activities = NULL, *maps = NULL, *functions = NULL;
-    char *old_activities = NULL, *old_maps = NULL, *old_functions = NULL;
-    char *saved_activities = NULL, *saved_maps = NULL, *saved_functions = NULL;
+static int activity_save_resource_span(const char *body, const char *key,
+                                       const char **start_out, size_t *len_out) {
+    const char *m = json_top_member(body, key);
+    *start_out = NULL;
+    *len_out = 0;
+    if (!m) return 0;
+    return json_object_value_span(body, key, start_out, len_out) == 0 ? 1 : -1;
+}
+
+void render_activity_save_json(int fd, struct request *req) {
+    const char *activities = NULL, *maps = NULL, *functions = NULL;
+    char *old_activities = NULL;
     size_t activities_len = 0, maps_len = 0, functions_len = 0;
     size_t old_activities_len = 0, old_maps_len = 0, old_functions_len = 0;
     size_t saved_activities_len = 0, saved_maps_len = 0, saved_functions_len = 0;
+    unsigned int old_act_hash = 0, old_map_hash = 0, old_fn_hash = 0;
+    unsigned int saved_act_hash = 0, saved_map_hash = 0, saved_fn_hash = 0;
+    struct semantic_json_hash new_act_sem, new_map_sem, new_fn_sem;
+    struct semantic_json_hash old_act_sem, old_map_sem, old_fn_sem;
+    struct semantic_json_hash saved_act_sem, saved_map_sem, saved_fn_sem;
+    struct semantic_json_hash cur_act_sem, cur_map_sem, cur_fn_sem;
+    int old_act_ok = 0, old_act_sem_ok = 0, old_map_sem_ok = 0, old_fn_sem_ok = 0;
     char base_revision[64], current_revision[40], final_revision[40];
-    char msg[768], commit_reply[32768], rollback_reply[32768], rollback_msg[768];
+    char msg[768], reply[OFFLINE_WRITER_REPLY_MAX], rollback_msg[768];
+    char request_id[96], rollback_req_id[96], backup_dir[512];
     int sync_remote, activity_changed, map_changed, function_changed;
-    int commit_rc = 0, rollback_ok = 1, lock_fd = -1;
+    int act_span, map_span, fn_span;
+    int commit_rc = 0, rollback_rc = 0, rollback_ok = 1, lock_fd = -1;
+    const char *outer, *outer_end = NULL;
     FILE *f;
-    if (!req->body || !req->body_len ||
-        json_object_value_copy(req->body, "activityList", &activities, &activities_len) != 0 ||
-        json_object_value_copy(req->body, "mapList", &maps, &maps_len) != 0 ||
-        json_object_value_copy(req->body, "functionList", &functions, &functions_len) != 0) {
+    backup_dir[0] = 0;
+    outer = req->body ? req->body : "";
+    while (*outer && isspace((unsigned char)*outer)) outer++;
+    if (*outer == '{') outer_end = find_matching_json(outer, '{', '}');
+    if (outer_end) {
+        const char *trail = outer_end + 1;
+        while (*trail && isspace((unsigned char)*trail)) trail++;
+        if (*trail) outer_end = NULL;
+    }
+    act_span = outer_end ? activity_save_resource_span(req->body, "activityList", &activities, &activities_len) : -1;
+    map_span = outer_end ? activity_save_resource_span(req->body, "mapList", &maps, &maps_len) : -1;
+    fn_span = outer_end ? activity_save_resource_span(req->body, "functionList", &functions, &functions_len) : -1;
+    sync_remote = outer_end ? json_top_bool(req->body, "syncRemote", 0) : 0;
+    if (!req->body || !req->body_len || !outer_end ||
+        act_span < 0 || map_span < 0 || fn_span < 0 ||
+        (!activities && !maps && !functions && !sync_remote)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
-            fputs("{\"ok\":false,\"error\":\"body must contain activityList, mapList, and functionList JSON objects\"}\n", f);
+            fputs("{\"ok\":false,\"error\":\"body must contain activityList, mapList, or functionList JSON objects\"}\n", f);
             fclose(f);
         }
         goto out;
     }
     base_revision[0] = 0;
-    json_string(req->body, "baseRevision", base_revision, sizeof(base_revision));
-    sync_remote = json_bool(req->body, "syncRemote", 0);
-    if (validate_resource_json(activities, activities_len, "Activities", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(maps, maps_len, "ButtonMaps", msg, sizeof(msg)) != 0 ||
-        validate_resource_json(functions, functions_len, "FunctionMaps", msg, sizeof(msg)) != 0) {
+    json_top_string(req->body, "baseRevision", base_revision, sizeof(base_revision));
+    msg[0] = 0;
+    if ((activities && validate_resource_json(activities, activities_len, "Activities", msg, sizeof(msg)) != 0) ||
+        (maps && validate_resource_json(maps, maps_len, "ButtonMaps", msg, sizeof(msg)) != 0) ||
+        (functions && validate_resource_json(functions, functions_len, "FunctionMaps", msg, sizeof(msg)) != 0)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":", f); json_write_string(f, msg); fputs("}\n", f);
             fclose(f);
         }
         goto out;
+    }
+    if ((activities && semantic_json_hash_mem(activities, activities_len, &new_act_sem) != 0) ||
+        (maps && semantic_json_hash_mem(maps, maps_len, &new_map_sem) != 0) ||
+        (functions && semantic_json_hash_mem(functions, functions_len, &new_fn_sem) != 0)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"activityList, mapList, or functionList contains invalid JSON\"}\n", f);
+            fclose(f);
+        }
+        goto out;
+    }
+    /* A hub whose writer plugin is not up yet could only keep this save
+       waiting for two minutes: say so now, before anything is staged. */
+    {
+        int retry_after = 0;
+        int writer_down = offline_writer_unavailable(msg, sizeof(msg), &retry_after);
+        if (writer_down) {
+            send_writer_unavailable(fd, writer_down, msg, retry_after);
+            goto out;
+        }
     }
     /* Hold the shared writer lock across revision comparison, commit, and
        read-back verification so no concurrent tab, Android save, or HA push
@@ -633,9 +721,16 @@ void render_activity_save_json(int fd, const struct request *req) {
         goto out;
     }
     old_activities = read_file_alloc(ACTIVITY_LIST, MAX_RESOURCE_FILE, &old_activities_len);
-    old_maps = read_file_alloc(MAP_LIST, MAX_RESOURCE_FILE, &old_maps_len);
-    old_functions = read_file_alloc(FUNCTION_LIST, MAX_RESOURCE_FILE, &old_functions_len);
-    if (!old_activities || !old_maps || !old_functions) {
+    if (old_activities) {
+        old_act_hash = resource_hash(old_activities, old_activities_len);
+        old_act_sem_ok = semantic_json_hash_mem(old_activities, old_activities_len, &old_act_sem) == 0;
+        free(old_activities);
+        old_activities = NULL;
+        old_act_ok = 1;
+    }
+    if (!old_act_ok ||
+        resource_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &old_map_hash, &old_maps_len) != 0 ||
+        resource_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &old_fn_hash, &old_functions_len) != 0) {
         f = send_json_start(fd, "503 Service Unavailable");
         if (f) {
             fputs("{\"ok\":false,\"error\":\"current ActivityList, MapList, or FunctionList is unavailable\"}\n", f);
@@ -643,43 +738,102 @@ void render_activity_save_json(int fd, const struct request *req) {
         }
         goto out;
     }
-    activity_revision(
-        old_activities, old_activities_len,
-        old_maps, old_maps_len,
-        old_functions, old_functions_len,
-        current_revision, sizeof(current_revision));
+    old_map_sem_ok = semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &old_map_sem) == 0;
+    old_fn_sem_ok = semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &old_fn_sem) == 0;
+    if ((!activities && !old_act_sem_ok) || (!maps && !old_map_sem_ok) || (!functions && !old_fn_sem_ok)) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"current ActivityList, MapList, or FunctionList is unavailable\"}\n", f);
+            fclose(f);
+        }
+        goto out;
+    }
+    snprintf(current_revision, sizeof(current_revision), "%08x-%08x-%08x",
+        old_act_hash, old_map_hash, old_fn_hash);
     if (!base_revision[0] || strcmp(base_revision, current_revision) != 0) {
         f = send_json_start(fd, "409 Conflict");
         if (f) {
-            fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded\",\"revision\":", f);
+            fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded; reload and try again\",\"revision\":", f);
             json_write_string(f, current_revision);
             fputs("}\n", f);
             fclose(f);
         }
         goto out;
     }
-    activity_changed = !json_semantically_matches(
-        activities, activities_len, old_activities, old_activities_len);
-    map_changed = !json_semantically_matches(
-        maps, maps_len, old_maps, old_maps_len);
-    function_changed = !json_semantically_matches(
-        functions, functions_len, old_functions, old_functions_len);
-    if (activity_changed || map_changed || function_changed) {
-        backup_resources();
+    if (!activities) new_act_sem = old_act_sem;
+    if (!maps) new_map_sem = old_map_sem;
+    if (!functions) new_fn_sem = old_fn_sem;
+    activity_changed = activities && (!old_act_sem_ok || !semantic_json_hash_equal(&new_act_sem, &old_act_sem));
+    map_changed = maps && (!old_map_sem_ok || !semantic_json_hash_equal(&new_map_sem, &old_map_sem));
+    function_changed = functions && (!old_fn_sem_ok || !semantic_json_hash_equal(&new_fn_sem, &old_fn_sem));
+    if (activity_changed || map_changed || function_changed || sync_remote) {
+        long total_kb = 0, usable_kb = 0;
+        if (sys_memory_kb(&total_kb, &usable_kb) == 0) {
+            long body_reclaim_kb = req->body_len >= 131072 ? (long)(req->body_len / 1024) : 0;
+            long staged_kb = (long)(((activity_changed ? activities_len : 0) +
+                (map_changed ? maps_len : 0) +
+                (function_changed ? functions_len : 0)) / 1024);
+            long avail_after_free_kb = usable_kb + body_reclaim_kb;
+            long need_reload_kb;
+            if (map_changed || (!activity_changed && !map_changed && !function_changed && sync_remote)) {
+                size_t target_maps_len = map_changed ? maps_len : old_maps_len;
+                need_reload_kb = staged_kb + (long)((target_maps_len * 4) / 1024) + 1536;
+            } else if (activity_changed || function_changed) {
+                need_reload_kb = staged_kb + 1536;
+            } else {
+                need_reload_kb = 1024;
+            }
+            if (usable_kb < staged_kb + 1536 || avail_after_free_kb < need_reload_kb) {
+                send_insufficient_memory(fd, req, NULL);
+                goto out;
+            }
+        }
     }
-    commit_reply[0] = 0;
+    if (activity_changed || map_changed || function_changed) {
+        backup_resources_to(backup_dir, sizeof(backup_dir));
+    }
+    int restart_needed = 0;
+    reply[0] = 0;
     msg[0] = 0;
     if (activity_changed || map_changed || function_changed || sync_remote) {
-        commit_rc = offline_activity_commit_locked(
-            activities, activities_len,
-            maps, maps_len,
-            functions, functions_len,
-            base_revision,
+        int stage_rc, stage_err;
+        errno = 0;
+        stage_rc = offline_activity_stage_and_submit(
+            activity_changed ? activities : NULL, activity_changed ? activities_len : 0,
+            map_changed ? maps : NULL, map_changed ? maps_len : 0,
+            function_changed ? functions : NULL, function_changed ? functions_len : 0,
+            base_revision, backup_dir,
             activity_changed, map_changed, function_changed,
-            commit_reply, sizeof(commit_reply), msg, sizeof(msg));
+            request_id, sizeof(request_id), msg, sizeof(msg));
+        if (stage_rc != 0) {
+            stage_err = errno;
+            offline_activity_stage_cleanup();
+            if (stage_err == ENOMEM || stage_err == ENOSPC) {
+                send_insufficient_memory(fd, req, msg);
+            } else {
+                f = send_json_start(fd, "500 Internal Server Error");
+                if (f) {
+                    fputs("{\"ok\":false,\"saved\":false,\"localOnly\":true,\"rolledBack\":true,\"error\":", f);
+                    json_write_string(f, msg[0] ? msg : "The offline activity transaction failed.");
+                    fputs("}\n", f);
+                    fclose(f);
+                }
+            }
+            goto out;
+        }
+        /* Free the full ~1 MB POST body before waiting on luaworks so this web
+           child does not pin request memory while the engine reloads. */
+        free(req->body);
+        req->body = NULL;
+        req->body_len = 0;
+        activities = NULL;
+        maps = NULL;
+        functions = NULL;
+        commit_rc = offline_writer_wait_locked(request_id, reply, sizeof(reply),
+            OFFLINE_WRITER_REPLY_MAX, msg, sizeof(msg), OFFLINE_WRITER_ANSWER_WAIT_MS);
         if (commit_rc == OFFLINE_WRITER_NO_ANSWER) {
             /* The plugin may still finish this save, so a rollback now would
-               land after it and undo it. Say so and leave both alone. */
+               land after it and undo it. Leave staged files until it answers. */
             f = send_json_start(fd, "504 Gateway Timeout");
             if (f) {
                 fputs("{\"ok\":false,\"saved\":false,\"pending\":true,\"localOnly\":true,"
@@ -689,43 +843,46 @@ void render_activity_save_json(int fd, const struct request *req) {
             }
             goto out;
         }
-        if (commit_rc != 0 && json_bool(commit_reply, "conflict", 0)) {
+        offline_activity_stage_cleanup();
+        if (commit_rc != 0 && json_bool(reply, "conflict", 0)) {
             char conflict_rev[64];
             conflict_rev[0] = 0;
-            json_string(commit_reply, "revision", conflict_rev, sizeof(conflict_rev));
+            json_string(reply, "revision", conflict_rev, sizeof(conflict_rev));
             f = send_json_start(fd, "409 Conflict");
             if (f) {
-                fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded\",\"revision\":", f);
+                fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded; reload and try again\",\"revision\":", f);
                 json_write_string(f, conflict_rev[0] ? conflict_rev : current_revision);
                 fputs("}\n", f);
                 fclose(f);
             }
             goto out;
         }
-        if (commit_rc != 0) goto rollback;
+        if (commit_rc != 0) {
+            /* The plugin's one answer once the engine is not coming back from
+               its reload: the editors show it as it is and stop counting
+               down to another try (advanced-editor-model.js classifyError). */
+            restart_needed = json_bool(reply, "restartNeeded", 0);
+            goto rollback;
+        }
     }
-    saved_activities = read_file_alloc(ACTIVITY_LIST, MAX_RESOURCE_FILE, &saved_activities_len);
-    saved_maps = read_file_alloc(MAP_LIST, MAX_RESOURCE_FILE, &saved_maps_len);
-    saved_functions = read_file_alloc(FUNCTION_LIST, MAX_RESOURCE_FILE, &saved_functions_len);
-    if (!saved_activities || !saved_maps || !saved_functions) {
+    if (resource_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &saved_act_hash, &saved_activities_len) != 0 ||
+        resource_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &saved_map_hash, &saved_maps_len) != 0 ||
+        resource_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &saved_fn_hash, &saved_functions_len) != 0) {
         snprintf(msg, sizeof(msg), "saved activity resources could not be read back");
         goto rollback;
     }
-    if (!json_semantically_matches(
-            saved_activities, saved_activities_len, activities, activities_len) ||
-        !json_semantically_matches(
-            saved_maps, saved_maps_len, maps, maps_len) ||
-        !json_semantically_matches(
-            saved_functions, saved_functions_len, functions, functions_len)) {
+    if (semantic_json_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &saved_act_sem) != 0 ||
+        semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &saved_map_sem) != 0 ||
+        semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &saved_fn_sem) != 0 ||
+        !semantic_json_hash_equal(&saved_act_sem, &new_act_sem) ||
+        !semantic_json_hash_equal(&saved_map_sem, &new_map_sem) ||
+        !semantic_json_hash_equal(&saved_fn_sem, &new_fn_sem)) {
         snprintf(msg, sizeof(msg),
             "the offline writer returned success, but its stored resources did not match");
         goto rollback;
     }
-    activity_revision(
-        saved_activities, saved_activities_len,
-        saved_maps, saved_maps_len,
-        saved_functions, saved_functions_len,
-        final_revision, sizeof(final_revision));
+    snprintf(final_revision, sizeof(final_revision), "%08x-%08x-%08x",
+        saved_act_hash, saved_map_hash, saved_fn_hash);
     f = send_json_start(fd, "200 OK");
     if (f) {
         fprintf(f,
@@ -751,34 +908,47 @@ void render_activity_save_json(int fd, const struct request *req) {
                 "Activities were saved locally, reloaded in the Hub engine, and published as a new paired-remote configuration revision.");
         }
         fputs(",\"reply\":", f);
-        json_write_string(f, commit_reply);
+        json_write_string(f, reply);
         fputs("}\n", f);
         fclose(f);
     }
     goto out;
 
 rollback:
-    rollback_ok = written_resource_matches(
-            ACTIVITY_LIST, old_activities, old_activities_len) &&
-        written_resource_matches(MAP_LIST, old_maps, old_maps_len) &&
-        written_resource_matches(
-            FUNCTION_LIST, old_functions, old_functions_len);
+    rollback_ok = old_act_sem_ok && old_map_sem_ok && old_fn_sem_ok &&
+        semantic_json_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &cur_act_sem) == 0 &&
+        semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &cur_map_sem) == 0 &&
+        semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &cur_fn_sem) == 0 &&
+        semantic_json_hash_equal(&cur_act_sem, &old_act_sem) &&
+        semantic_json_hash_equal(&cur_map_sem, &old_map_sem) &&
+        semantic_json_hash_equal(&cur_fn_sem, &old_fn_sem);
     rollback_msg[0] = 0;
-    if (!rollback_ok) {
-        rollback_reply[0] = 0;
-        rollback_ok = offline_activity_commit_locked(
-                old_activities, old_activities_len,
-                old_maps, old_maps_len,
-                old_functions, old_functions_len,
-                NULL,
-                1, 1, 1,
-                rollback_reply, sizeof(rollback_reply),
-                rollback_msg, sizeof(rollback_msg)) == 0 &&
-            written_resource_matches(
-                ACTIVITY_LIST, old_activities, old_activities_len) &&
-            written_resource_matches(MAP_LIST, old_maps, old_maps_len) &&
-            written_resource_matches(
-                FUNCTION_LIST, old_functions, old_functions_len);
+    if (!rollback_ok && backup_dir[0]) {
+        int rb_act = activity_changed ? 1 : 0;
+        int rb_map = map_changed ? 1 : 0;
+        int rb_fn = function_changed ? 1 : 0;
+        if (!rb_act && !rb_map && !rb_fn) {
+            rb_act = 1; rb_map = 1; rb_fn = 1;
+        }
+        reply[0] = 0;
+        if (offline_activity_stage_and_submit(
+                NULL, 0, NULL, 0, NULL, 0,
+                NULL, backup_dir,
+                rb_act, rb_map, rb_fn,
+                rollback_req_id, sizeof(rollback_req_id),
+                rollback_msg, sizeof(rollback_msg)) == 0) {
+            rollback_rc = offline_writer_wait_locked(rollback_req_id, reply, sizeof(reply),
+                OFFLINE_WRITER_REPLY_MAX, rollback_msg, sizeof(rollback_msg),
+                OFFLINE_WRITER_ANSWER_WAIT_MS);
+            offline_activity_stage_cleanup();
+            rollback_ok = rollback_rc == 0 && old_act_sem_ok && old_map_sem_ok && old_fn_sem_ok &&
+                semantic_json_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &cur_act_sem) == 0 &&
+                semantic_json_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &cur_map_sem) == 0 &&
+                semantic_json_hash_file(FUNCTION_LIST, MAX_RESOURCE_FILE, &cur_fn_sem) == 0 &&
+                semantic_json_hash_equal(&cur_act_sem, &old_act_sem) &&
+                semantic_json_hash_equal(&cur_map_sem, &old_map_sem) &&
+                semantic_json_hash_equal(&cur_fn_sem, &old_fn_sem);
+        }
     }
     f = send_json_start(fd, "500 Internal Server Error");
     if (f) {
@@ -788,6 +958,7 @@ rollback:
             rollback_ok ? "true" : "false");
         json_write_string(f, msg[0] ? msg :
             "The offline activity transaction failed.");
+        if (restart_needed) fputs(",\"restartNeeded\":true", f);
         if (!rollback_ok) {
             fputs(",\"rollbackError\":", f);
             json_write_string(f, rollback_msg[0] ? rollback_msg :
@@ -799,9 +970,7 @@ rollback:
 
 out:
     if (lock_fd >= 0) close(lock_fd);
-    free(activities); free(maps); free(functions);
-    free(old_activities); free(old_maps); free(old_functions);
-    free(saved_activities); free(saved_maps); free(saved_functions);
+    free(old_activities);
 }
 
 /* Activity time restrictions: when an activity can't be started.

@@ -46,17 +46,15 @@ import {
 const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(SIM_DIR, "public");
 const FIXTURE_PATH = path.join(SIM_DIR, "fixtures", "activity-config.json");
+const FIXTURE_DIR = path.join(SIM_DIR, "fixtures");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 8787);
 const MAX_BODY = 64 * 1024 * 1024;
 const EVENT_LOG_LIMIT = 50;
 
-// The shell lazy-loads the vendor editor from the hub's absolute routes;
-// in the sim those map onto the vendored copies under public/vendor/.
-const ASSET_ALIASES = {
-  "/assets/activity-ui.js": "/vendor/activity-ui.js",
-  "/assets/activity-ui.css": "/vendor/activity-ui.css"
-};
+// The shell's own absolute asset routes have no sim alias: the sim serves
+// the ES modules. (/assets/activity-ui.* is the hub's legacy page's only.)
+const ASSET_ALIASES = {};
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -93,8 +91,12 @@ function newRevision() {
   return `${crypto.randomBytes(4).toString("hex")}-${crypto.randomBytes(4).toString("hex")}`;
 }
 
-function loadFixture() {
-  const parsed = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
+function loadFixture(name) {
+  // Names are fixture files in fixtures/, never paths from a request.
+  const file = typeof name === "string" && /^[a-z0-9-]+$/.test(name)
+    ? path.join(FIXTURE_DIR, `${name}.json`)
+    : FIXTURE_PATH;
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
   state.revision = typeof parsed.revision === "string" && parsed.revision
     ? parsed.revision
     : newRevision();
@@ -104,6 +106,7 @@ function loadFixture() {
   state.deviceList = parsed.deviceList || { DevicesWithFeatures: [] };
   state.currentActivityId = "-1";
   state.haState = { version: 0, receivedMs: 0, states: [], rates: new Map() };
+  state.fixture = parsed; // for the sim's content resources (favorites)
 }
 
 function logEvent(entry) {
@@ -526,43 +529,88 @@ function handleActivityRun(res, params) {
   });
 }
 
+/* Sim only: the next activity saves fail the way the hub's can (POST
+   /api/sim/save-fault {"faults": [...]}), one per save, in order:
+   "busy" plain-text 503 with Retry-After (the child cap), "locked" JSON 503
+   (the writer lock), "reloading" 500 rolledBack (the engine is reloading),
+   "lost" 504 after the save was applied, "pending" 504 with nothing applied,
+   "other" another writer renames the last activity first (a 409 the editor
+   rebases past), "same" another writer renames the first one (a conflict). */
+let simSaveFaults = [];
+
+function simSaveFault(res, params) {
+  const fault = simSaveFaults.shift();
+  if (!fault) return false;
+  if (fault === "busy") {
+    res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "5", "Cache-Control": "no-store" });
+    res.end("hub busy, try again\n");
+  } else if (fault === "locked") {
+    sendJson(res, 503, { ok: false, error: "another change is still being saved on the hub; try again" });
+  } else if (fault === "reloading") {
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, error: "The hub is still loading its last change. Nothing was saved: try again in a minute." });
+  } else if (fault === "stuck") {
+    // The hub's one answer once its engine is not coming back from its last
+    // reload (codexactivity.lua engineReload.restartError, restartNeeded).
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, restartNeeded: true, error: "The hub has not finished loading its last change and is not going to. Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again." });
+  } else if (fault === "pending") {
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "lost") {
+    handleActivitySave({ writeHead() {}, end() {} }, params);
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "other" || fault === "same") {
+    const list = state.activityList.Activities ?? [];
+    const target = fault === "same" ? list[0] : list[list.length - 1];
+    if (target) target.Name = `${target.Name} (renamed elsewhere)`;
+    state.revision = newRevision();
+    return false;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 function handleActivitySave(res, params) {
   const { baseRevision, activityList, mapList, functionList } = params;
   const syncRemote = params.syncRemote === true || params.syncRemote === "true" || params.syncRemote === "1";
-  if (
-    !activityList || typeof activityList !== "object" || Array.isArray(activityList) ||
-    !mapList || typeof mapList !== "object" || Array.isArray(mapList) ||
-    !functionList || typeof functionList !== "object" || Array.isArray(functionList)
-  ) {
-    sendError(res, 400, "body must contain activityList, mapList, and functionList JSON objects");
+  const hasAct = Object.hasOwn(params, "activityList");
+  const hasMap = Object.hasOwn(params, "mapList");
+  const hasFn = Object.hasOwn(params, "functionList");
+  if ((!hasAct && !hasMap && !hasFn && !syncRemote) ||
+      (hasAct && (!activityList || typeof activityList !== "object" || Array.isArray(activityList))) ||
+      (hasMap && (!mapList || typeof mapList !== "object" || Array.isArray(mapList))) ||
+      (hasFn && (!functionList || typeof functionList !== "object" || Array.isArray(functionList)))) {
+    sendError(res, 400, "body must contain activityList, mapList, or functionList JSON objects");
     return;
   }
-  if (!Array.isArray(activityList.Activities)) {
+  if (hasAct && !Array.isArray(activityList.Activities)) {
     sendError(res, 400, "activityList must contain an Activities array");
     return;
   }
-  if (!Array.isArray(mapList.ButtonMaps)) {
+  if (hasMap && !Array.isArray(mapList.ButtonMaps)) {
     sendError(res, 400, "mapList must contain a ButtonMaps array");
     return;
   }
-  if (!Array.isArray(functionList.FunctionMaps)) {
+  if (hasFn && !Array.isArray(functionList.FunctionMaps)) {
     sendError(res, 400, "functionList must contain a FunctionMaps array");
     return;
   }
   if (!baseRevision || String(baseRevision) !== state.revision) {
     sendJson(res, 409, {
       ok: false,
-      error: "activity resources changed since this editor loaded",
+      error: "activity resources changed since this editor loaded; reload and try again",
       revision: state.revision
     });
     return;
   }
-  const activityChanged = !jsonEqual(activityList, state.activityList);
-  const mapChanged = !jsonEqual(mapList, state.mapList);
-  const functionChanged = !jsonEqual(functionList, state.functionList);
-  state.activityList = activityList;
-  state.mapList = mapList;
-  state.functionList = functionList;
+  const nextAct = hasAct ? activityList : state.activityList;
+  const nextMap = hasMap ? mapList : state.mapList;
+  const nextFn = hasFn ? functionList : state.functionList;
+  const activityChanged = hasAct && !jsonEqual(nextAct, state.activityList);
+  const mapChanged = hasMap && !jsonEqual(nextMap, state.mapList);
+  const functionChanged = hasFn && !jsonEqual(nextFn, state.functionList);
+  state.activityList = nextAct;
+  state.mapList = nextMap;
+  state.functionList = nextFn;
   state.revision = newRevision();
   const remoteRefreshed = activityChanged || mapChanged || functionChanged || syncRemote;
   let message;
@@ -976,7 +1024,7 @@ let captureArmed = false;
    dropped one's files deleted), "select" for a listed picture and "default"
    for Logitech's. Picture names here are made up. */
 const SIM_BG_DEFAULT = "00000000-0000-4000-8000-0000000000d1.png";
-const SIM_BG_MAX_BYTES = 512 * 1024;
+const SIM_BG_MAX_BYTES = 32 * 1024;
 let simBgSettings = null;
 const simBgImages = new Map(); // base name -> PNG bytes
 let simBgNext = 1;
@@ -1010,13 +1058,18 @@ function simBgPng(text, width, height, what) {
     b64 = b64.slice(comma + 1);
   }
   const bytes = Buffer.from(b64, "base64");
-  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 512 KB.` };
+  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 32 KB.` };
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(sig) || bytes.toString("latin1", 12, 16) !== "IHDR") {
     return { error: `The ${what} isn't a PNG.` };
   }
   const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
   if (w !== width || h !== height) return { error: `The ${what} must be ${width}x${height} pixels, not ${w}x${h}.` };
+  // Only 8-bit RGBA or palette PNGs show on a screen remote (#238, #462);
+  // the hub checks the same in stage_png_text and stagedPng.
+  if (bytes[24] !== 8 || (bytes[25] !== 6 && bytes[25] !== 3)) {
+    return { error: `The ${what} must be an 8-bit RGBA or palette PNG.` };
+  }
   return { bytes };
 }
 
@@ -1091,11 +1144,84 @@ function handleRemoteBackgroundImage(res, params) {
 const SIM_FAVORITES_DEVICE = "74521691"; // the fixture's LG TV, the channel device of two activities
 const simFavorites = new Map(); // deviceId -> { etag, positions: [{number, name, image?, station}] }
 const simImages = new Map(); // name -> PNG bytes
+const simContent = new Map(); // resource name -> resource, for ContentProfileKey fixtures
 let simIconNext = 1;
 let simFavoriteNext = 1;
 
+/* The stock remote resolves CD_<ContentProfileKey> and the service its
+   ContentUser preferences name, then shows the stations that list names,
+   in its order (appscommon/favoritesmanager.lua). */
+function simContentKey(deviceId) {
+  const key = findDeviceEntry(deviceId)?.Device?.ContentProfileKey;
+  return (typeof key === "string" || typeof key === "number") && /^[0-9]+$/.test(String(key))
+    ? String(key)
+    : String(deviceId);
+}
+
+function simFavoriteService(contentKey) {
+  const entry = simContent.get("ContentUser")?.preferences?.[contentKey];
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const id in entry) return id; // the remote takes the first pairs() gives
+  return undefined;
+}
+
+function simStationKey(value) {
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (value && typeof value === "object") return simStationKey(value.id);
+  return undefined;
+}
+
+function simLineup(serviceId) {
+  const byStation = new Map();
+  if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) return byStation;
+  const channels = simContent.get(`CS_${serviceId}`)?.channels;
+  if (!Array.isArray(channels)) return byStation;
+  for (const channel of channels) {
+    const station = channel?.station;
+    const id = simStationKey(station);
+    if (id === undefined) continue;
+    const given = station && typeof station === "object" ? station.fullName || station.shortName : "";
+    const name = typeof given === "string" ? given.trim() : "";
+    byStation.set(id, {
+      number: ["string", "number"].includes(typeof channel?.number) ? String(channel.number) : "",
+      name: Buffer.from(name).subarray(0, 64).toString(),
+      station: id,
+    });
+  }
+  return byStation;
+}
+
+function simShownPositions(contentKey, serviceId) {
+  const content = simContent.get(`CD_${contentKey}`);
+  const dial = content?.services?.[serviceId]?.dialPositions;
+  const stations = simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations;
+  if (!Array.isArray(stations)) return [];
+  const byStation = new Map();
+  for (const p of Array.isArray(dial) ? dial : []) {
+    const id = simStationKey(p?.station);
+    if (id !== undefined && !byStation.has(id)) byStation.set(id, p);
+  }
+  const lineup = simLineup(serviceId);
+  return stations.map((s) => {
+    const id = simStationKey(s);
+    const position = byStation.get(id);
+    const fallback = lineup.get(id);
+    if (!position && !fallback) return null;
+    const given = typeof position?.name === "string" ? position.name : "";
+    const number = ["string", "number"].includes(typeof position?.number) ? String(position.number) : "";
+    return {
+      ...fallback,
+      ...position,
+      number: number || fallback?.number || "",
+      name: given.trim() ? given : fallback?.name ?? "",
+      station: id,
+    };
+  }).filter(Boolean);
+}
+
 function resetSimFavorites() {
   simFavorites.clear();
+  simContent.clear();
   simFavoriteNext = 1;
   simFavorites.set(SIM_FAVORITES_DEVICE, {
     etag: "\"sim-favorites-0\"",
@@ -1106,6 +1232,20 @@ function resetSimFavorites() {
         station: "00000000-0000-4000-8000-0000000051a2" },
     ],
   });
+  const content = state.fixture?.content;
+  if (content && typeof content === "object") {
+    for (const [name, resource] of Object.entries(content)) {
+      simContent.set(name, structuredClone(resource));
+    }
+    for (const entry of devicesWithFeatures()) {
+      const deviceId = String(entry?.Device?.["Id-"] ?? "");
+      if (!deviceId) continue;
+      const key = simContentKey(deviceId);
+      if (simContent.has(`CD_${key}`) || simContent.get("ContentUser")?.preferences?.[key]) {
+        simFavorites.set(deviceId, { etag: `"sim-content-${deviceId}-0"`, contentKey: key });
+      }
+    }
+  }
 }
 resetSimFavorites();
 
@@ -1127,7 +1267,7 @@ function simNeededImages() {
     }
   }
   for (const [deviceId, favorites] of simFavorites) {
-    for (const pos of favorites.positions) {
+    for (const pos of favorites.positions ?? []) {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       if (uuid) {
         add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
@@ -1144,7 +1284,6 @@ function simNeededImages() {
 const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
 
 function simFavoritesReply(deviceId) {
-  // As the hub: it runs action tiles (#310), so an app may offer them.
   const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0, actionTiles: true };
   const favorites = simFavorites.get(deviceId);
   if (!favorites) {
@@ -1161,11 +1300,19 @@ function simFavoritesReply(deviceId) {
   reply.exists = true;
   reply.canCreate = true;
   reply.etag = favorites.etag;
-  reply.serviceId = "{00000000-0000-4000-8000-00000000511e}";
-  reply.count = favorites.positions.length;
+  let positions;
+  if (favorites.contentKey !== undefined) {
+    const serviceId = simFavoriteService(favorites.contentKey);
+    reply.serviceId = serviceId;
+    positions = simShownPositions(favorites.contentKey, serviceId);
+  } else {
+    reply.serviceId = "{00000000-0000-4000-8000-00000000511e}";
+    positions = favorites.positions;
+  }
+  reply.count = positions.length;
   // As the hub: an empty list is left out.
-  if (favorites.positions.length) {
-    reply.positions = favorites.positions.map((pos) => {
+  if (positions.length) {
+    reply.positions = positions.map((pos) => {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       return {
         number: pos.number, name: pos.name, station: pos.station,
@@ -1212,7 +1359,13 @@ function handleFavoritesSet(res, params) {
     const blocked = simFavoritesReply(deviceId).reason;
     if (blocked) return refuse(422, blocked);
   }
-  const oldPositions = old?.positions ?? [];
+  const contentKey = old?.contentKey;
+  const serviceId = contentKey !== undefined ? simFavoriteService(contentKey) : undefined;
+  const content = contentKey !== undefined ? simContent.get(`CD_${contentKey}`) : undefined;
+  const dialPositions = contentKey !== undefined
+    ? (Array.isArray(content?.services?.[serviceId]?.dialPositions) ? content.services[serviceId].dialPositions : [])
+    : null;
+  const oldPositions = dialPositions ?? old?.positions ?? [];
   const usedStations = new Set();
   const next = [];
   const newImages = [];
@@ -1291,9 +1444,45 @@ function handleFavoritesSet(res, params) {
   for (const entry of next) {
     if (!entry.station) entry.station = simFavoriteUuid();
   }
-  simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
+  if (contentKey !== undefined) {
+    const service = content?.services?.[serviceId];
+    if (service) {
+      if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) {
+        const replacement = new Map();
+        for (const position of next) if (position.station) replacement.set(String(position.station), position);
+        const merged = [];
+        for (const position of dialPositions ?? []) {
+          const station = position?.station != null ? String(position.station) : "";
+          merged.push(replacement.get(station) ?? position);
+          replacement.delete(station);
+        }
+        for (const position of next) {
+          if (!position.station || !oldPositions.some((p) => String(p.station) === String(position.station))) merged.push(position);
+        }
+        service.dialPositions = merged;
+      } else {
+        const shown = new Set((simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations ?? [])
+          .map((s) => String(s?.id)));
+        const unshown = (dialPositions ?? []).filter((p) => p && !shown.has(String(p.station)));
+        service.dialPositions = [...next, ...unshown];
+      }
+    }
+    const user = simContent.get("ContentUser");
+    if (user) {
+      const stations = next.map((position) => ({ id: position.station }));
+      user.preferences ??= {};
+      for (const key of [contentKey, deviceId]) {
+        user.preferences[key] ??= {};
+        user.preferences[key][serviceId] ??= {};
+        user.preferences[key][serviceId].stations = stations;
+      }
+    }
+    simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, contentKey });
+  } else {
+    simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
+  }
   // Logos this device used and no favorite uses now.
-  const used = new Set([...simFavorites.values()].flatMap((f) => f.positions.map((pos) => pos.image)));
+  const used = new Set([...simFavorites.values()].flatMap((f) => (f.positions ?? []).map((pos) => pos.image)));
   for (const pos of oldPositions) {
     if (pos.image && !used.has(pos.image)) simImages.delete(`ci_${pos.image.replace(/\.png$/, "")}`);
   }
@@ -1491,6 +1680,7 @@ const SIM_DIAG_VERDICTS = {
   never_asked: ["The remote never asked the hub for its setup", "During the check the hub saw no request from the remote. Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle and run the check again."],
   stopped_before_sync: ["The hub answered, then the remote stopped", "The remote asked for its setup and the hub answered, but the remote did not start to sync. Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle and run the check again."],
   account_conflict: ["The remote and the hub disagree about the account", "The hub's discovery server is not the stock address. A remote with a screen refuses a hub that does not match what it was set up with, and shows \"An account conflict between your Harmony Remote and hub has been detected.\" Factory reset the remote: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15 second Off hold, pair it again, then set it on the charger."],
+  unchanged_no_sync: ["The remote was told nothing changed, so it didn't sync", "The hub answered the remote's state check with \"not changed\" (304), so the remote fetched nothing. That answer is right only if the remote really has the hub's current version; if you have just changed the background or the activities, the remote believes it is up to date even though it never finished fetching. Do not factory reset the remote for this. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync."],
   fetch_failed: ["Something failed while the remote set up", "The hub could not answer the remote's request for ContentUser. Attach this report to the GitHub issue so the missing item can be added."],
   sync_unfinished: ["The sync started but did not finish", "The remote began to pull its setup from the hub and then stopped before it ended the sync. Restart the remote with the 15 second Off hold and set it back on the cradle. Attach this report if it happens again."],
   completed: ["Setup and sync completed", "The remote asked the hub for its setup, received it and finished syncing. If the remote's screen still shows the setup screen, hold Off for about 15 seconds to restart it."],
@@ -1500,6 +1690,7 @@ const SIM_DIAG_SCRIPTS = {
   completed: [[0, "asked"], [1, "answered"], [2, "sync"], [3, "end"]],
   never_asked: [],
   stopped_before_sync: [[0, "asked"], [1, "answered"]],
+  unchanged_no_sync: [[0, "asked"], [1, "answered"], [2, "unchanged"]],
   account_conflict: [[0, "asked"], [1, "conflict"]],
   fetch_failed: [[0, "asked"], [1, "answered"], [2, "sync"], [2, "fail"]],
   sync_unfinished: [[0, "asked"], [1, "answered"], [2, "sync"]],
@@ -1508,9 +1699,26 @@ const SIM_DIAG_LINES = {
   asked: "Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]",
   answered: "Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200",
   conflict: "Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200",
+  unchanged: "Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp digest=absent replyCode=304",
   sync: "Dec 11 09:15:03.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList",
   fail: "Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard could not serve local resource ContentUser",
   end: "Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end",
+};
+/* #278: mode 2 (Extender), like remote_diag.c's classifier and route. */
+const SIM_MODE2_BACKUP = "preferences.mode2.bak";
+const SIM_MODE2_FIRST = "The hub's setup mode is 2 (a hub set up as an Extender), and a remote needs the number 3.";
+const SIM_MODE2_OFFER = ` Repair hub setup saves a copy of the hub's setup file as ${SIM_MODE2_BACKUP}, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.`;
+const SIM_MODE2_BLOCKER_OFF = " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.";
+const SIM_MODE2_REPAIR = {
+  kind: "mode2",
+  available: true,
+  backup: SIM_MODE2_BACKUP,
+  steps: [
+    `Save a copy of the hub's setup file as ${SIM_MODE2_BACKUP}.`,
+    "Change the setup mode in that file from 2 to 3.",
+    "Restart the hub once. It is back in about two minutes.",
+  ],
+  keeps: "Your account, remotes, devices and activities are not changed.",
 };
 let simDiag;
 
@@ -1518,7 +1726,12 @@ function resetSimDiag() {
   simDiag = {
     scenario: "completed",
     maxMs: Number(process.env.SIM_DIAG_MAX_MS) || 8000,
-    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" },
+    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes", cloudBlocker: true },
+    /* After "Repair hub setup" the sim hub is "down" for this long, like the
+       hub while it restarts (POST /api/sim/diagnostics {"restartMs"}). */
+    restartMs: 0,
+    downUntil: 0,
+    repairs: 0,
     startedAt: 0,
     endedAt: 0,
     result: "idle",
@@ -1567,8 +1780,19 @@ function simDiagVerdict() {
   else if (simDiag.result === "idle") code = screens ? "ready" : "no_screen_remote";
   else if (!events.has("asked")) code = running ? "waiting" : "never_asked";
   else if (events.has("sync")) code = running ? "syncing" : "sync_unfinished";
+  else if (events.has("unchanged")) code = running ? "waiting_for_sync" : "unchanged_no_sync";
   else code = running ? "waiting_for_sync" : "stopped_before_sync";
   const [title, detail] = SIM_DIAG_VERDICTS[code];
+  if (code === "hub_state_invalid" && s.mode === "number2") {
+    const extra = [
+      s.isSetupComplete === "false" ? " The hub says its setup is not complete, so a remote will not sync." : "",
+      !s.contextPresent ? " The hub's Context file is missing." : "",
+    ].join("");
+    const base = SIM_MODE2_FIRST + extra.replace(/^ /, " ");
+    return s.cloudBlocker
+      ? { code, title, detail: base + SIM_MODE2_OFFER, repair: SIM_MODE2_REPAIR }
+      : { code, title, detail: base + SIM_MODE2_BLOCKER_OFF, repair: { kind: "mode2", available: false, reason: "cloud_blocker_off" } };
+  }
   return { code, title, detail };
 }
 
@@ -1577,7 +1801,7 @@ function simDiagBody(withLines, extra = {}) {
   const s = simDiag.saved;
   const running = simDiag.result === "running";
   const events = simDiagEvents();
-  const lines = ["asked", "answered", "conflict", "sync", "fail", "end"].filter((e) => events.has(e)).map((e) => SIM_DIAG_LINES[e]);
+  const lines = ["asked", "answered", "conflict", "unchanged", "sync", "fail", "end"].filter((e) => events.has(e)).map((e) => SIM_DIAG_LINES[e]);
   const elapsed = Math.min(300, Math.round(simDiagElapsedMs() / 1000));
   const paired = simRemotes.map((r) => ({ slot: Number(r.DeviceIndex), equadId: r.EquadID, skinId: r.SkinId }));
   const body = {
@@ -1586,6 +1810,7 @@ function simDiagBody(withLines, extra = {}) {
     api: 1,
     melodious: "2.6.0-rc1",
     firmware: "SIMULATED HUB",
+    hub: { uptimeSeconds: 253, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: 12288, restartedRecently: true },
     checks: {
       remotes: running
         ? { read: false, pairingOpen: false, skipped: true }
@@ -1612,6 +1837,8 @@ function simDiagBody(withLines, extra = {}) {
     events: {
       asked: events.has("asked"), answered: events.has("answered"), syncStarted: events.has("sync"),
       syncEnded: events.has("end"), failed: events.has("fail") ? 1 : 0, linkLoss: 0, linkEstablished: 0,
+      digestReply: events.has("conflict") ? 200 : events.has("unchanged") ? 304 : 0,
+      digestUnchanged: events.has("unchanged"),
     },
     verdict: simDiagVerdict(),
   };
@@ -1620,14 +1847,48 @@ function simDiagBody(withLines, extra = {}) {
 }
 
 function handleDiagGet(res, urlPath) {
-  sendJson(res, 200, simDiagBody(/[?&]lines=1(&|$)/.test(urlPath)));
+  if (Date.now() < simDiag.downUntil) {
+    res.socket?.destroy();
+    return;
+  }
+  const body = simDiagBody(/[?&]lines=1(&|$)/.test(urlPath));
+  /* A hub that restarted a moment ago, as the real one reports itself. */
+  if (simDiag.repairs > 0) body.hub = { ...body.hub, uptimeSeconds: 12, restartedRecently: true };
+  sendJson(res, 200, body);
+}
+
+/* POST {"action":"repair_hub_setup","confirm":true}: refuses like the hub and,
+   on success, holds mode 3 with the setup seeded, as the hub is after the restart. */
+function simDiagRepair(res, params) {
+  const s = simDiag.saved;
+  if (jsonTopToken(params.__raw, "confirm") !== "true") {
+    sendJson(res, 400, { ok: false, error: 'Repair hub setup changes the hub\'s setup file and restarts the hub, so it needs {"confirm":true}.' });
+    return;
+  }
+  if (s.mode !== "number2") {
+    sendJson(res, 409, { ok: false, error: "The hub's setup mode is not the number 2, so there is nothing to repair here and nothing was changed." });
+    return;
+  }
+  if (!s.cloudBlocker) {
+    sendJson(res, 409, { ok: false, error: "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed." });
+    return;
+  }
+  Object.assign(s, { mode: "number3", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" });
+  simDiag.repairs += 1;
+  simDiag.downUntil = Date.now() + simDiag.restartMs;
+  sendJson(res, 200, {
+    ok: true, action: "repair_hub_setup", repaired: true, backup: SIM_MODE2_BACKUP, rebooting: true,
+    message: `The hub's setup mode is now 3 and a copy of the old file is kept as ${SIM_MODE2_BACKUP}. The hub is restarting and is back in about two minutes.`,
+  });
 }
 
 function handleDiagSet(res, params) {
   const action = jsonTopToken(params.__raw, "action");
   const restart = jsonTopToken(params.__raw, "restart") === "true";
   simDiagTick();
-  if (action === '"start"') {
+  if (action === '"repair_hub_setup"') {
+    simDiagRepair(res, params);
+  } else if (action === '"start"') {
     const running = simDiag.result === "running";
     if (!running || restart) {
       simDiag.result = "running";
@@ -1642,7 +1903,7 @@ function handleDiagSet(res, params) {
     }
     sendJson(res, 200, simDiagBody(false, { action: "stop" }));
   } else {
-    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over).' });
+    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over), or {"action":"repair_hub_setup","confirm":true}.' });
   }
 }
 
@@ -2574,7 +2835,7 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "LCA007",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: [
       "Ha2 on the Elite",
@@ -2589,21 +2850,23 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "hue",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: ["the SCENES group"],
   },
 ];
 
 function simHomeControlPublic(device) {
-  return { ...device, alsoClears: [...device.alsoClears] };
+  // A removed device stays listed as ignored (#504), with nothing left for a
+  // further removal to clear.
+  return { ...device, alsoClears: device.ignored ? [] : [...device.alsoClears] };
 }
 
 function handleHomeControlRemove(res, params) {
   const id = String(params.deviceId ?? "");
   const index = simHomeControl.findIndex((d) => d.id === id);
-  if (!id || index < 0) {
-    // An unknown id is a quiet no-op, like the hub's.
+  if (!id || index < 0 || simHomeControl[index].ignored) {
+    // An unknown or already-removed id is a quiet no-op, like the hub's.
     sendJson(res, 200, { ok: true, localOnly: true, noOp: true, removed: {}, references: [] });
     return;
   }
@@ -2616,13 +2879,28 @@ function handleHomeControlRemove(res, params) {
     });
     return;
   }
-  simHomeControl.splice(index, 1);
+  device.ignored = true;
   sendJson(res, 200, {
-    ok: true, localOnly: true, reloaded: true,
+    ok: true, localOnly: true, reloaded: true, ignored: true,
     deviceId: id, name: device.name,
     removed: { groups: [], maps: [], buttons: [], programs: [] },
     references: [], alsoClears: device.alsoClears,
     gatewayRemoved: device.gatewayLastDevice ? device.gatewayId : null,
+  });
+}
+
+function handleHomeControlRestore(res, params) {
+  const id = String(params.deviceId ?? "");
+  const device = simHomeControl.find((d) => d.id === id);
+  if (!id || !device || !device.ignored) {
+    sendJson(res, 200, { ok: true, localOnly: true, noOp: true, restored: false, removed: {}, references: [] });
+    return;
+  }
+  delete device.ignored;
+  sendJson(res, 200, {
+    ok: true, localOnly: true, restored: true, reloaded: true,
+    deviceId: id, name: device.name,
+    removed: {}, references: [], alsoClears: [],
   });
 }
 
@@ -3532,6 +3810,12 @@ function handleExport(res, pathname) {
     return;
   }
   if (pathname === "/export/bundle") {
+    // The hub's v3 shape (codex_webui's send_bundle_download): every member
+    // a string under "files", so the web app's restore summary and the
+    // hub's own restore read the same members. The lists and the
+    // restrictions are what the single exports give; the settings the
+    // simulator keeps no state for are fixed stand-ins.
+    const text = (value) => JSON.stringify(value);
     sendJson(res, 200, {
       format: "harmony-owner-bundle-v3",
       formatVersion: 3,
@@ -3539,12 +3823,29 @@ function handleExport(res, pathname) {
       // The sim's sign-in is off, so like the hub it omits the account files.
       accountFiles: "omitted-signin-off",
       simulated: true,
-      "ActivityList.json": state.activityList,
-      "MapList.json": state.mapList,
-      "FunctionList.json": state.functionList,
-      "DeviceList.json": state.deviceList,
-      "AutomationConfig.json": {},
-      "activity-restrictions.json": { version: 1, activities: simRestrictions }
+      files: {
+        "DeviceList.json": text(state.deviceList),
+        "FunctionList.json": text(state.functionList),
+        "ProtocolList.json": text({ Protocols: CATALOG_PROTOCOLS }),
+        "ActivityList.json": text(state.activityList),
+        "MapList.json": text(state.mapList),
+        "AutomationConfig.json": "{}",
+        "mqtt-config.json": text({ enabled: false, broker: { host: "", password: "" }, baseTopic: "harmony/hub" }),
+        "wpa_supplicant.conf": 'network={\n  ssid="simulated"\n  psk="simulated"\n}\n',
+        "bt-devices.json": text({ version: 1, devices: [] }),
+        "activity-restrictions.json": text({ version: 1, activities: simRestrictions }),
+        "cloud-blocker.conf": "1\n",
+        "timezone.conf": "America/New_York\nEST5EDT,M3.2.0,M11.1.0\n",
+        "multi_remote.conf": simMultiEnabled ? "1\n" : "0\n",
+        // Same-hub-only settings, as on a hub: clearly fake stand-ins (the
+        // simulator keeps no such state, and no member is ever empty).
+        "bthid_target": "type=btkeyboard\nbdaddr=02:00:00:00:00:01\n",
+        "bthid_profile": "type=btkeyboard\n",
+        "usb_eth.conf": "ENABLED=0\nWIFI_OFF=0\nIP_MODE=dhcp\n",
+        "androidtv/tvs.tsv": "androidtv00000000\t192.0.2.10\t-\t-\tsimulated TV\n",
+        "androidtv/client.key.der": Buffer.from("simulated client key (not a real key)").toString("base64"),
+        "webos/tvs.tsv": "webos00000000\t192.0.2.11\t-\tsimulated\tsimulated TV\t-\n"
+      }
     }, { "Content-Disposition": 'attachment; filename="harmony-owner-bundle.json"' });
     return;
   }
@@ -3577,7 +3878,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
   // Home-control devices added in the Logitech app.
-  "POST /api/home-control/remove",
+  "POST /api/home-control/remove", "POST /api/home-control/restore",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -3709,6 +4010,7 @@ async function handleApi(req, res, pathname, url) {
       handleActivityRun(res, params);
       return;
     case "POST /api/activity-save":
+      if (simSaveFault(res, params)) return;
       handleActivitySave(res, params);
       return;
     case "POST /api/activity-sync":
@@ -3749,9 +4051,10 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/sim/reset": {
       try {
-        loadFixture();
+        loadFixture(typeof params.fixture === "string" && params.fixture ? params.fixture : undefined);
         resetSimRemotes();
         resetSimBackground();
+        simSaveFaults = [];
         simImages.clear();
         simIconNext = 1;
         resetSimFavorites();
@@ -3911,6 +4214,9 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/home-control/remove":
       handleHomeControlRemove(res, params);
       return;
+    case "POST /api/home-control/restore":
+      handleHomeControlRestore(res, params);
+      return;
     case "GET /api/webos/status":
       sendJson(res, 200, { ok: true, version: "1.0.0", tvs: [...simWebOs.tvs.values()].map(simWebOsPublicTv) });
       return;
@@ -3952,6 +4258,7 @@ async function handleApi(req, res, pathname, url) {
       // Sim only: {"scenario", "maxMs", "saved": {...}} picks what the remote does and what the hub holds.
       if (typeof params.scenario === "string") simDiag.scenario = params.scenario;
       if (Number(params.maxMs) > 0) simDiag.maxMs = Number(params.maxMs);
+      if (Number(params.restartMs) >= 0 && params.restartMs !== undefined) simDiag.restartMs = Number(params.restartMs);
       if (params.saved && typeof params.saved === "object") Object.assign(simDiag.saved, params.saved);
       sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved });
       return;
@@ -4012,7 +4319,7 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/sim/config-ready":
       // Sim only: {"ready": bool, "reason": code, "message": text} — what the
       // hub's readiness report says (reasons: engine-starting, resource-sync,
-      // blank-hub-check, reload-pending, starting, plugin-not-running, ...).
+      // blank-hub-check, reload-pending, reload-stuck, starting, plugin-not-running, ...).
       simConfigReady = {
         ready: Boolean(params.ready),
         reason: String(params.reason || (params.ready ? "ready" : "starting")),
@@ -4064,6 +4371,10 @@ async function handleApi(req, res, pathname, url) {
       sendJson(res, 200, { ok: true, cookies: [...simCookies], ...(added ? { deviceId: added } : {}) });
       return;
     }
+    case "POST /api/sim/save-fault":
+      simSaveFaults = Array.isArray(params.faults) ? params.faults.map(String) : [];
+      sendJson(res, 200, { ok: true, faults: simSaveFaults });
+      return;
     case "POST /api/sim/send-failure":
       // Sim only: {"deviceId"|"activityId", "engineCode", "msg", "btFailed",
       // "dataDeviceId"} makes that device's sends (or that activity's starts)

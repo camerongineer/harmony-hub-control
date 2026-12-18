@@ -21,13 +21,14 @@ const {
   normalizeHost,
   normalizePort,
 } = require("./settings");
-const { discoverHubs, fetchHubId, probeHub } = require("./discovery");
+const { discoverHubs, fetchHubId, probeHub, findMovedHub } = require("./discovery");
 const { createSchemeHandler } = require("./scheme");
 const {
   attachSessionSecurity,
   attachWindowSecurity,
   isTrustedIpcSender,
 } = require("./security");
+const { buildAppMenuTemplate } = require("./menu");
 const { createCatalogService } = require("./catalog/client");
 const { runSignInWindow } = require("./catalog/signin-window");
 const { registerCatalogIpcHandlers } = require("./ipc");
@@ -47,6 +48,7 @@ const {
   swapInto,
 } = require("./self-update");
 const { findHubKey, readLocalHubZip, updateHub } = require("./hub-update");
+const { plainErrorDetail } = require("./plain-errors");
 const { reinstallHub } = require("./hub-reinstall");
 const {
   classifyHubSignals,
@@ -160,115 +162,20 @@ function openWizardPage() {
 }
 
 function buildAppMenu() {
-  const isMac = process.platform === "darwin";
-  const template = [
-    ...(isMac
-      ? [
-          {
-            label: app.name,
-            submenu: [
-              { role: "about" },
-              {
-                label: "Check for Updates…",
-                click: () => checkForUpdatesNow(),
-              },
-              {
-                label: "Reinstall / Repair Hub Software…",
-                click: () => reinstallHubFlow(),
-              },
-              { type: "separator" },
-              {
-                label: "Settings…",
-                accelerator: "CmdOrCtrl+,",
-                click: () => openSettingsPage(),
-              },
-              ...(getWizardDevAvailable()
-                ? [
-                    {
-                      label: "Set Up a New Harmony Hub…",
-                      click: () => openWizardPage(),
-                    },
-                  ]
-                : []),
-              { type: "separator" },
-              { role: "services" },
-              { type: "separator" },
-              { role: "hide" },
-              { role: "hideOthers" },
-              { role: "unhide" },
-              { type: "separator" },
-              { role: "quit" },
-            ],
-          },
-        ]
-      : [
-          // Windows/Linux have no app menu: Settings and setup live here.
-          {
-            label: "File",
-            submenu: [
-              {
-                label: "Settings…",
-                accelerator: "CmdOrCtrl+,",
-                click: () => openSettingsPage(),
-              },
-              ...(getWizardDevAvailable()
-                ? [{ label: "Set Up a New Harmony Hub…", click: () => openWizardPage() }]
-                : []),
-              {
-                label: "Check for Updates…",
-                click: () => checkForUpdatesNow(),
-              },
-              {
-                label: "Reinstall / Repair Hub Software…",
-                click: () => reinstallHubFlow(),
-              },
-              { type: "separator" },
-              { role: "quit" },
-            ],
-          },
-        ]),
-    {
-      label: "Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
+  const template = buildAppMenuTemplate({
+    appName: app.name,
+    platform: process.platform,
+    wizardAvailable: getWizardDevAvailable(),
+    onCheckUpdates: () => checkForUpdatesNow(),
+    onReinstallHub: () => reinstallHubFlow(),
+    onOpenSettings: () => openSettingsPage(),
+    onOpenWizard: () => openWizardPage(),
+    onToggleDevTools: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.toggleDevTools();
+      }
     },
-    {
-      label: "View",
-      submenu: [
-        { role: "reload" },
-        { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
-        { role: "togglefullscreen" },
-        { type: "separator" },
-        {
-          label: "Developer Tools",
-          accelerator: isMac ? "Alt+Command+I" : "Ctrl+Shift+I",
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.toggleDevTools();
-            }
-          },
-        },
-      ],
-    },
-    {
-      label: "Window",
-      submenu: [
-        { role: "minimize" },
-        ...(isMac ? [{ role: "zoom" }, { type: "separator" }, { role: "front" }] : [{ role: "close" }]),
-      ],
-    },
-  ];
+  });
   return Menu.buildFromTemplate(template);
 }
 
@@ -296,7 +203,7 @@ async function askAboutUpdateChecks() {
     detail:
       "Melodious can ask GitHub once a day whether a newer version is out. " +
       "GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. " +
-      "Nothing downloads unless you choose to. You can change this in Settings.",
+      `Nothing downloads unless you choose to. You can change this later in App Settings… (in the ${process.platform === "darwin" ? "Melodious" : "File"} menu of this app).`,
     buttons: ["Check daily", "Not now"],
     defaultId: 0,
     cancelId: 1,
@@ -458,12 +365,12 @@ async function updateHubFlow(release) {
     await showMessage({
       type: result.ok ? "info" : "warning",
       message: result.ok ? (result.alreadyCurrent ? "The hub is up to date" : "The hub was updated") : "Check the hub",
-      detail: result.message,
+      detail: plainErrorDetail(result.message),
     });
     return result;
   } catch (err) {
     sendHubStep("");
-    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: err?.message || String(err) });
+    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: plainErrorDetail(err?.message || String(err)) });
     return { ok: false, error: err?.message || String(err) };
   } finally {
     updatingHub = false;
@@ -486,6 +393,7 @@ async function reinstallHubFlow() {
     const authHeader = settingsStore.getHubAuthHeader();
     return await reinstallHub({
       hub,
+      appVersion: app.getVersion(),
       keyPath,
       keyLabel: keyPath.replace(os.homedir(), "~"),
       getHubVersion: () => fetchHubVersion({ host: hub.host, port: hub.port, authHeader }),
@@ -521,7 +429,7 @@ async function reinstallHubFlow() {
       showMessage,
       onStart: () => {
         setDockProgress(2);
-        // Settings → Updates shows the progress.
+        // The desktop Settings window's Updates section shows the progress.
         if (pageMode !== "settings") openSettingsPage();
       },
     });
@@ -684,22 +592,32 @@ function registerIpcHandlers() {
           if (probed) onlineAddrs.add(`${h.host}:${h.port}`);
         })
     );
-    // A known hub that moved address (DHCP) answers at a new host:port.
-    // Match it by hubId and update the remembered address, never duplicate.
-    const knownAddrs = new Set(remembered.map((h) => `${h.host}:${h.port}`));
+    // A known hub that moved address (DHCP, Wi-Fi→Ethernet #563) answers
+    // at a new host:port. Match it by Hub ID and update the remembered
+    // address in place, never duplicate — and never substitute a
+    // different hub for one that is simply offline.
+    const idByHost = new Map();
+    const fetchIdOnce = async ({ host }) => {
+      if (!idByHost.has(host)) idByHost.set(host, await fetchHubId({ host }));
+      return idByHost.get(host);
+    };
     await Promise.all(
-      found
-        .filter((f) => !knownAddrs.has(`${f.host}:${f.port || f.webUiPort || 8080}`))
-        .map(async (f) => {
-          const port = f.port || f.webUiPort || 8080;
-          const hubId = await fetchHubId({ host: f.host });
-          if (!hubId) return;
-          const known = settingsStore.listHubs().find((h) => h.hubId === hubId);
-          if (known && (known.host !== f.host || known.port !== port)) {
-            settingsStore.setHub({ host: f.host, port, hubId, id: known.id, activate: false });
-            onlineAddrs.add(`${f.host}:${port}`);
+      remembered.map(async (h) => {
+        if (h.hubId) {
+          const moved = await findMovedHub(h, found, fetchIdOnce);
+          if (moved) {
+            settingsStore.setHub({ host: moved.host, port: moved.port, hubId: moved.hubId, id: h.id, activate: false });
+            onlineAddrs.add(`${moved.host}:${moved.port}`);
           }
-        })
+        } else if (onlineAddrs.has(`${h.host}:${h.port}`)) {
+          // Learn the stable Hub ID while the hub answers at its saved
+          // address, so a later move can be recognised (#563).
+          const hubId = await fetchIdOnce({ host: h.host });
+          if (hubId) {
+            settingsStore.setHub({ host: h.host, port: h.port, hubId, id: h.id, activate: false });
+          }
+        }
+      })
     );
     // Last-known reachability for the shell switcher and the Your hubs list.
     const next = {};
@@ -971,6 +889,7 @@ function registerIpcHandlers() {
     getMainWindow: () => mainWindow,
     getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     isWizardAvailable: () => getWizardDevAvailable(),
+    appVersion: app.getVersion(),
     userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
     pickFirmwareFile: async (win) => {
       if (E2E && typeof globalThis.__melodiousWizardOverrides?.pickFirmwareFile === "function") {
@@ -1113,6 +1032,56 @@ app.whenReady().then(() => {
 
   pageMode = settingsStore.getHub() ? "shell" : "connect";
 
+  // #563: the active hub's saved address stopped answering (Wi-Fi turned
+  // off once Ethernet works, a new DHCP lease). Rediscover by Hub ID and
+  // update the remembered address in place; the scheme reads the active
+  // hub fresh per request, so the next request lands on the new address.
+  // Single-flight with a cooldown: the unreachable path fires per poll.
+  let rediscoveryInFlight = null;
+  let lastRediscoveryAt = 0;
+  const rediscoverActiveHub = () => {
+    if (rediscoveryInFlight || process.env.MELODIOUS_E2E === "1") return rediscoveryInFlight;
+    const now = Date.now();
+    if (now - lastRediscoveryAt < 30_000) return null;
+    const active = settingsStore.getActiveHub();
+    if (!active?.hubId) return null;
+    lastRediscoveryAt = now;
+    rediscoveryInFlight = (async () => {
+      try {
+        const found = await discoverHubs({
+          authHeaderFor: (candidate) => settingsStore.getHubAuthHeader(candidate),
+        });
+        const moved = await findMovedHub(active, found);
+        if (!moved) return null;
+        settingsStore.setHub({
+          host: moved.host,
+          port: moved.port,
+          hubId: moved.hubId,
+          id: active.id,
+          activate: false,
+        });
+        lastUnreachableError = null;
+        hubReachability = {
+          ...hubReachability,
+          [active.id]: { online: true, at: Date.now() },
+        };
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("desktop:hub-moved", {
+            host: moved.host,
+            port: moved.port,
+            name: active.name,
+          });
+        }
+        return moved;
+      } catch {
+        return null;
+      } finally {
+        rediscoveryInFlight = null;
+      }
+    })();
+    return rediscoveryInFlight;
+  };
+
   const shellDir = path.join(__dirname, "..", "build", "shell");
   const connectDir = path.join(__dirname, "connect");
 
@@ -1122,12 +1091,14 @@ app.whenReady().then(() => {
     getHub: () => settingsStore.getHub(),
     getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     getPageMode: () => pageMode,
+    isUpdatingHub: () => updatingHub,
     onHubAuthRequired: (info) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("desktop:hub-auth-required", info);
       }
     },
     onHubUnreachable: (info) => {
+      rediscoverActiveHub();
       lastUnreachableError = "Can't reach the hub";
       const activeId = settingsStore.getActiveHubId();
       if (activeId) {
@@ -1138,6 +1109,19 @@ app.whenReady().then(() => {
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("desktop:hub-unreachable", info);
+      }
+    },
+    onHubReachable: (info) => {
+      lastUnreachableError = null;
+      const activeId = settingsStore.getActiveHubId();
+      if (activeId) {
+        hubReachability = {
+          ...hubReachability,
+          [activeId]: { online: true, at: Date.now() },
+        };
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("desktop:hub-reachable", info);
       }
     },
   });

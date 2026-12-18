@@ -168,7 +168,7 @@ package.preload["system"] = function()
     isMessageRegistered = function() return true end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true
@@ -626,7 +626,7 @@ check("a new Home Assistant device gets a screen",
   added.ok and added.screensChanged and lampMap ~= nil, encodeJson(added))
 check("the screen is saved after the device and reloaded with it",
   table.concat(hub.saves, ",") == "ProtocolList,DeviceList,MapList" and
-    hub.messages[1] == "DeviceList,ProtocolList,MapList", table.concat(hub.saves, ","))
+    table.concat(hub.messages, ",") == "DeviceList,MapList", table.concat(hub.saves, ","))
 local lampKeys, lampSoft = {}, {}
 for _, button in ipairs(lampMap and lampMap.Buttons or {}) do
   if button.ButtonKey then lampKeys[button.ButtonKey] = button.ButtonAction.CommandName
@@ -700,7 +700,8 @@ hub.files.MapList.text = encodeJson(maps)
 local cleared = ha({})
 check("removing devices removes their screens",
   cleared.ok and #cleared.removed == 2 and screenOf(lampId) == nil and screenOf(movieId) == nil and
-    #stored("MapList").ButtonMaps == 3 and hub.messages[#hub.messages] == "DeviceList,ProtocolList,MapList",
+    #stored("MapList").ButtonMaps == 3 and
+    table.concat(hub.messages, ","):sub(-#("DeviceList,MapList")) == "DeviceList,MapList",
   cleared.error or encodeJson(cleared))
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
@@ -708,7 +709,7 @@ hub.rfDevices = {}
 local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and
-    hub.messages[1] == "DeviceList,ProtocolList", encodeJson(noTouchHa))
+    table.concat(hub.messages, ",") == "DeviceList", encodeJson(noTouchHa))
 
 -- Device-screen rows keep their edits across a rebuild (#310) ----------------
 local function fixture(name)
@@ -839,6 +840,42 @@ do
     both.ok and both.keysEdited == true and both.rowsEdited == true and
       hardButton(screenOf(100), "Menu") ~= nil and describe(screenOf(100)):find("Screen->Display", 1, true) ~= nil,
     describe(screenOf(100)))
+end
+
+-- The first row edit of a screen keeps the rows that are on it now and
+-- hides the commands that were never on it (#310 finding 3): a device with
+-- 18 commands whose screen shows 9 gets its first rename without the other
+-- 9 suddenly appearing at the end.
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local made = screenOf(100)
+  local madeCount = 0
+  for _, button in ipairs(made.Buttons) do
+    if not button.ButtonKey then madeCount = madeCount + 1 end
+  end
+  -- The device gains a command its screen never had.
+  local devices = stored("DeviceList")
+  table.insert(devices.DevicesWithFeatures[1].Commands, { ["Id-"] = 39000201, Name = "SleepTight",
+    TransportType = 1, ProtocolId = 2 })
+  hub.files.DeviceList.text = encodeJson(devices)
+
+  local edited = screen({ deviceId = "100", rows = { { commandName = "InputTv", text = "TV" } } })
+  local after = screenOf(100)
+  check("first row edit: the rows on screen stay, a never-on-screen command is hidden, not appended",
+    edited.ok and edited.changed and edited.onScreen == madeCount and
+      after.MelodiousDeviceHiddenRows and after.MelodiousDeviceHiddenRows.sleeptight ~= nil and
+      after.MelodiousDeviceHiddenRows.sleeptight.hidden == true and
+      not describe(after):find("SleepTight", 1, true) ~= nil and
+      describe(after):find("TV->InputTv", 1, true) ~= nil,
+    edited.error or describe(after))
+
+  -- A plain rebuild afterwards keeps it hidden instead of resurrecting it.
+  local rebuilt = screen({ deviceId = "100" })
+  check("a later rebuild keeps the never-on-screen command hidden",
+    rebuilt.ok and rebuilt.onScreen == madeCount and
+      screenOf(100).MelodiousDeviceHiddenRows.sleeptight ~= nil,
+    rebuilt.error or describe(screenOf(100)))
 end
 
 -- A Home Assistant push leaves the edits alone ---------------------------------

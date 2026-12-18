@@ -391,13 +391,73 @@ const stale = await req(
 );
 check("save with stale baseRevision -> 409 with current revision", stale.status === 409 && typeof stale.json?.revision === "string", `got ${stale.status}`);
 
+const partialMaps = structuredClone(configAfter.json.mapList);
+partialMaps.ButtonMaps[0].Buttons[0].ButtonKey = "QA_Partial_Key";
+const partialSave = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision,
+    mapList: partialMaps,
+  }),
+);
+check(
+  "partial save (mapList alone) -> 200 with mapChanged=true and activity/function unchanged",
+  partialSave.status === 200 && partialSave.json?.saved === true &&
+    partialSave.json?.activityChanged === false &&
+    partialSave.json?.mapChanged === true &&
+    partialSave.json?.functionChanged === false,
+  partialSave.text.slice(0, 200),
+);
+const configPartial = await req(API, "/api/activity-config");
+check(
+  "partial save updated MapList and kept ActivityList/FunctionList unchanged",
+  configPartial.json?.mapList?.ButtonMaps?.[0]?.Buttons?.[0]?.ButtonKey === "QA_Partial_Key" &&
+    JSON.stringify(configPartial.json?.activityList) === JSON.stringify(configAfter.json?.activityList) &&
+    JSON.stringify(configPartial.json?.functionList) === JSON.stringify(configAfter.json?.functionList),
+);
+const partialStale = await req(
+  API,
+  "/api/activity-save",
+  jsonBody({
+    baseRevision: configAfter.json.revision, // stale after partialSave
+    mapList: config.json.mapList,
+  }),
+);
+check(
+  "partial save against changed base -> 409 with reload instruction",
+  partialStale.status === 409 && /reload/i.test(partialStale.json?.error ?? ""),
+  partialStale.text.slice(0, 200),
+);
+
+const largeConfig = structuredClone(configPartial.json);
+largeConfig.activityList.Activities[0].Name = "QA Large Save";
+largeConfig.activityList.Activities[0].Notes = "x".repeat(1100 * 1024);
+const largeBody = JSON.stringify({
+  baseRevision: configPartial.json.revision,
+  activityList: largeConfig.activityList,
+});
+check("the changed save is between 1 and 2 MiB", Buffer.byteLength(largeBody) > 1024 * 1024 && Buffer.byteLength(largeBody) < 2 * 1024 * 1024);
+const largeSave = await req(API, "/api/activity-save", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: largeBody,
+});
+check("changed save between 1 and 2 MiB -> 200 saved", largeSave.status === 200 && largeSave.json?.saved === true && largeSave.json?.activityChanged === true, largeSave.text.slice(0, 200));
+
 console.log("\n== box resource limits ==");
 const big = await req(API, "/api/activity-save", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
+  body: `{"pad":"${"x".repeat(2100 * 1024)}"}`,
+});
+check("activity-save body over 2 MiB -> 413", big.status === 413, `got ${big.status}`);
+const ordinaryBig = await req(API, "/api/ha-devices", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
   body: `{"pad":"${"x".repeat(1100 * 1024)}"}`,
 });
-check("body over the box's 1 MiB MAX_REQUEST_BODY -> 413", big.status === 413, `got ${big.status}`);
+check("ordinary routes keep the 1 MiB MAX_REQUEST_BODY -> 413", ordinaryBig.status === 413, `got ${ordinaryBig.status}`);
 
 console.log("\n== control plane (out-of-band) ==");
 const events = await req(CTRL, "/events");
@@ -771,7 +831,7 @@ const version = await req(API, "/api/version");
 check(
   "GET /api/version -> 200 melodious version, api level and features",
   version.status === 200 && version.json?.ok === true && version.json?.product === "melodious" &&
-    /^\d+\.\d+\.\d+(?:-rc[1-9]\d*)?$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
+    /^\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
     version.json?.update?.protocol === 0 && version.json?.features?.includes("activity-save"),
   version.text.slice(0, 200),
 );
@@ -1175,6 +1235,31 @@ check(
     "POST /api/home-control/remove reaches the writer and passes its reply on",
     removed.status === 200 && removed.json?.ok === true && removed.json?.deviceId === "hue-1",
     removed.text.slice(0, 200),
+  );
+
+  const restoreNoBody = await req(API, "/api/home-control/restore", jsonBody({}));
+  check(
+    "POST /api/home-control/restore without a deviceId is a 400",
+    restoreNoBody.status === 400 && restoreNoBody.json?.ok === false,
+    restoreNoBody.text.slice(0, 200),
+  );
+
+  const restoreCrossSite = await req(API, "/api/home-control/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/restore refuses a cross-site Origin",
+    restoreCrossSite.status === 403 && restoreCrossSite.json?.ok === false,
+    restoreCrossSite.text.slice(0, 200),
+  );
+
+  const restored = await req(API, "/api/home-control/restore", jsonBody({ deviceId: "hue-1" }));
+  check(
+    "POST /api/home-control/restore reaches the writer and passes its reply on",
+    restored.status === 200 && restored.json?.ok === true && restored.json?.deviceId === "hue-1",
+    restored.text.slice(0, 200),
   );
 }
 
