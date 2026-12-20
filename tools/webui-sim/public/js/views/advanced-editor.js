@@ -6,7 +6,7 @@
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
-import { ACTIVITY_TYPES, ROLE_TYPES, parseActivityActions } from "../wizard-model.js";
+import { ACTIVITY_TYPES, ROLE_TYPES, offerSwapRetarget, parseActivityActions, retargetActivitySlices, showSwapLeftovers } from "../wizard-model.js";
 import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
@@ -18,7 +18,7 @@ import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
 const PRESSES = [["ButtonAction", "Press"], ["ButtonLongPressAction", "Hold"], ["ButtonDoublePressAction", "Double press"]];
 const ICON_GLYPHS = ["tv", "movie", "sports_esports", "music_note", "speaker", "computer", "cast", "videocam", "settings_input_hdmi", "home", "settings_remote", "play_arrow", "bluetooth", "wifi", "schedule"];
-const ICON_COLORS = ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64"];
+const ICON_COLORS = ["#f26e21", "#1e88e5", "#43a047", "#8e24aa", "#e53935", "#455a64", "#000000", "none"];
 // The remote fetches <BaseImageUri><ImageKey> and the hub answers it for any
 // host; a new activity gets this one. Data for the remote, never fetched by
 // the browser (.invalid can't resolve), so not written as a URL literal.
@@ -32,6 +32,12 @@ function ensureStylesheet() {
   link.href = "css/advanced-editor.css";
   link.dataset.advancedEditor = "1";
   document.head.appendChild(link);
+}
+
+function iconColorHtml(color, selected) {
+  const none = color === "none";
+  const label = none ? "No background (transparent)" : `Colour ${color}`;
+  return `<button type="button" class="ae-swatch" data-color="${color}" aria-pressed="${selected}" aria-label="${label}" style="--swatch:${none ? "transparent" : color}${none ? ";width:auto;padding:0 8px;border-radius:var(--shape-md)" : ""}">${none ? "None" : ""}</button>`;
 }
 
 const hubAdapter = {
@@ -50,6 +56,7 @@ export function createAdvancedEditorView(section) {
   let loading = false;
   let busyTimer = null;
   let unsubscribe = null;
+  let pendingSwaps = [];
   const icon$ = { glyph: ICON_GLYPHS[0], color: ICON_COLORS[0], busy: false };
 
   section.innerHTML = `<div class="ae" data-ae>
@@ -195,7 +202,7 @@ export function createAdvancedEditorView(section) {
         <span class="ae-icon-preview">${name ? imageTile(`/api/remote-images/image?name=${encodeURIComponent(name)}`, "tv", { size: 56 }) : "No icon"}</span>
         <div class="ae-icon-tools">
           <div class="ae-swatches" role="group" aria-label="Symbol">${ICON_GLYPHS.map((g) => `<button type="button" class="icon-btn" data-glyph="${g}" aria-pressed="${g === icon$.glyph}" aria-label="${g.replace(/_/g, " ")}">${icon(g, { size: 20 })}</button>`).join("")}</div>
-          <div class="ae-swatches" role="group" aria-label="Tile colour">${ICON_COLORS.map((c) => `<button type="button" class="ae-swatch" data-color="${c}" aria-pressed="${c === icon$.color}" aria-label="Colour ${c}" style="--swatch:${c}"></button>`).join("")}</div>
+          <div class="ae-swatches" role="group" aria-label="Tile colour">${ICON_COLORS.map((c) => iconColorHtml(c, c === icon$.color)).join("")}</div>
           <div class="ae-row-actions">
             <button type="button" class="btn btn-tonal btn-sm" data-act="iconuse"${icon$.busy ? " disabled" : ""}>Use this symbol</button>
             <label class="btn btn-tonal btn-sm ae-upload">Upload image…<input type="file" accept="image/*" data-upload hidden${icon$.busy ? " disabled" : ""}></label>
@@ -447,6 +454,7 @@ export function createAdvancedEditorView(section) {
     }
     setStatus(result);
     renderIssues();
+    if (result.kind === "saved") await showSwapLeftovers(confirmDialog, activityName(draft()?.activity), pendingSwaps.splice(0), draft());
     return result;
   }
 
@@ -488,6 +496,7 @@ export function createAdvancedEditorView(section) {
     });
     if (discard) {
       model.discard();
+      pendingSwaps = [];
       markDirty();
     }
     return discard;
@@ -508,6 +517,7 @@ export function createAdvancedEditorView(section) {
 
   function openActivity(id) {
     if (!model.open(id)) return false;
+    pendingSwaps = [];
     autoMapDraft();
     return true;
   }
@@ -556,12 +566,18 @@ export function createAdvancedEditorView(section) {
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {
       const i = Number(t.closest("[data-role]").dataset.role);
+      const fromId = rf === "device" && text(draft()?.activity.Roles[i]?.["DeviceId-"]);
       edit((d) => {
         const role = d.activity.Roles[i];
         if (rf === "device") { role["DeviceId-"] = Number(t.value); role.SelectedInput = null; }
         if (rf === "type") role.__type = t.value;
         if (rf === "input") role.SelectedInput = t.value ? { ChannelNumber: null, "Id-": role.SelectedInput?.["Id-"] ?? 0, Name: t.value } : null;
       }, { redraw: rf === "device" });
+      if (fromId && t.value && fromId !== t.value) {
+        offerSwapRetarget(openSheet, esc, draft(), fromId, deviceLabel(config(), fromId), hub.deviceById(t.value), (swap) => edit((d) => {
+          pendingSwaps.push(retargetActivitySlices({ ...d, ...swap }));
+        }, { redraw: true }));
+      }
     }
     if (t.matches("[data-upload]") && t.files?.[0]) {
       try {
@@ -650,7 +666,7 @@ export function createAdvancedEditorView(section) {
       case "more": return moreMenu(t);
       case "diff": return showDiff();
       case "keepmine": model.keepMine(); return setStatus({ kind: "idle" });
-      case "usehub": if (model.useHub()) autoMapDraft(); json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
+      case "usehub": if (model.useHub()) { pendingSwaps = []; autoMapDraft(); } json.load({ force: true }); status = { kind: "idle" }; renderRoster(); return renderWork();
       default:
     }
   });
@@ -735,10 +751,12 @@ export function createAdvancedEditorView(section) {
     canvas.width = canvas.height = size;
     const g = canvas.getContext("2d");
     const r = size * 0.22;
-    g.beginPath();
-    g.roundRect(0, 0, size, size, r);
-    g.fillStyle = icon$.color;
-    g.fill();
+    if (icon$.color !== "none") {
+      g.beginPath();
+      g.roundRect(0, 0, size, size, r);
+      g.fillStyle = icon$.color;
+      g.fill();
+    }
     draw(g);
     return canvas.toDataURL("image/png");
   }
